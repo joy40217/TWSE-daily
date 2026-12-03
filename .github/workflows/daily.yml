@@ -71,7 +71,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url || steps.deploy_retry.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -101,13 +101,31 @@ jobs:
 
       - uses: actions/configure-pages@v5
 
+      # artifact 名稱加上第幾次執行：重跑失敗的 job 時，舊的那份還留在同一個 run 裡，
+      # 同名的有兩份時 deploy-pages 會拒絕發布
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
+          name: github-pages-${{ github.run_attempt }}
 
+      # GitHub 偶爾在上傳完的幾秒內還查不到剛上傳的 artifact（Found 0 artifact(s)），等 30 秒再試一次
       - name: 發布網頁
         id: deploy
+        continue-on-error: true
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
+
+      - name: 等 30 秒後重新發布
+        if: steps.deploy.outcome == 'failure'
+        run: sleep 30
+
+      - name: 發布網頁（重試）
+        id: deploy_retry
+        if: steps.deploy.outcome == 'failure'
+        uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
 
       # 網頁發布後才送通知，點連結時一定看得到新報告
       - name: 安裝中文字型（圖表用）
@@ -123,5 +141,5 @@ jobs:
         if: steps.build.outputs.new_day != ''
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          REPORT_URL: ${{ steps.deploy.outputs.page_url }}
+          REPORT_URL: ${{ steps.deploy.outputs.page_url || steps.deploy_retry.outputs.page_url }}
         run: python scripts/report.py --notify ${{ steps.build.outputs.new_day }}
