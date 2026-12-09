@@ -74,7 +74,7 @@ def read_quarter(store, ds, year, q):
 
 def load(store, first_year, last_year):
     """{代號: ([可以用的第一天, ...], [指標 dict, ...])}，每季一筆：
-    {'roe', 'gm'（毛利率）, 'om'（營業利益率）, 'debt'（負債比）, 'ttm_ni', 'ttm_rev'}；從 first_year 前一年載入，近四季才湊得滿"""
+    {'roe', 'gm'（毛利率）, 'om'（營業利益率）, 'debt'（負債比）, 'ttm_ni', 'ttm_rev', 'eq'（歸屬母公司權益，千元）}；從 first_year 前一年載入，近四季才湊得滿"""
     ytd, bal = {}, {}
     for year in range(first_year - 1, last_year + 1):
         for q in (1, 2, 3, 4):
@@ -109,7 +109,7 @@ def load(store, first_year, last_year):
                  "gm": round(ttm["gp"] / rev * 100, 2) if ttm["gp"] is not None and rev and rev > 0 else None,
                  "om": round(ttm["oi"] / rev * 100, 2) if ttm["oi"] is not None and rev and rev > 0 else None,
                  "debt": round(liab / assets * 100, 2) if liab is not None and assets else None,
-                 "ttm_ni": ttm["ni"], "ttm_rev": rev}
+                 "ttm_ni": ttm["ni"], "ttm_rev": rev, "eq": eq}
             days, vals = out.setdefault(code, ([], []))
             days.append(avail_day(year, q))
             vals.append(m)
@@ -141,6 +141,20 @@ def valuation(store, day):
                 pe = num(r.get("PEratio"))
                 out[code] = (pe if pe and pe > 0 else None, num(r.get("PBratio")), num(r.get("DividendYield")))
     return out
+
+
+def size_ranks(fund, val, day, keep=lambda c: True):
+    """{代號: 市值名次（1＝最大）}：市值 ≈ 當天的股價淨值比 × 已公布最新一季的歸屬母公司權益
+    （＝ 股價 × 每股淨值 × 股數，不用管面額）；沒有淨值比（權益為負等）或還沒有季報的不排名"""
+    caps = []
+    for code, (_, pb, _) in val.items():
+        if not pb or pb <= 0 or not keep(code):
+            continue
+        m = latest(fund, code, day)
+        if m and m["eq"] and m["eq"] > 0:
+            caps.append((-pb * m["eq"], code))
+    caps.sort()
+    return {code: i + 1 for i, (_, code) in enumerate(caps)}
 
 
 def screen_bits(m, yoy3, pe):

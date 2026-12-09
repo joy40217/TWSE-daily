@@ -2,8 +2,8 @@
 
 - 每天價格：漲停、跌停、停牌、月線旗標、分割用參考價
 - 模擬：持有天數、成本、檔數上限與排序、漲停買不到、跌停賣不掉、不重複持有、大盤濾網、隔天開盤買、
-  停損、移動停利、停利、技術指標出場、基本面篩選、每月換股
-- 基本面：年初累計換近四季、公布期限、篩選條件
+  停損、移動停利、停利、技術指標出場、基本面篩選、選股範圍（市值前幾大）、處置股不買、每月換股、等權基準
+- 基本面：年初累計換近四季、公布期限、篩選條件、市值排名
 - 技術指標：均線、連續紅黑 K、黃金交叉、KD、MACD、出場旗標
 - 績效計算、整支程式跑得完
 """
@@ -43,8 +43,8 @@ def plan(**kw):
     return p
 
 
-def cand(code, reg="up", yoy=10.0, names=("A",), bits=0, roe=None):
-    return (code, reg, names, yoy, None, bits, roe)
+def cand(code, reg="up", yoy=10.0, names=("A",), bits=0, roe=None, size=None, disp=0):
+    return (code, reg, names, yoy, None, bits, roe, size, disp)
 
 
 FLAT = prices([100.0] * 10)
@@ -136,6 +136,31 @@ class Simulate(unittest.TestCase):
         self.assertEqual([t[0] for t in P.simulate(DAYS, cs, px, plan(screen_bit=2))["trades"]], ["2317"])
         self.assertEqual(len(P.simulate(DAYS, cs, px, plan(screen_bit=1))["trades"]), 2)
 
+    def test_size_universe(self):
+        px = {"1101": FLAT, "2317": FLAT, "3008": FLAT}
+        cs = {DAYS[0]: [cand("1101", size=120), cand("2317", size=30), cand("3008")]}
+        self.assertEqual(len(P.simulate(DAYS, cs, px, plan(slots=5))["trades"]), 3)
+        self.assertEqual(sorted(t[0] for t in P.simulate(DAYS, cs, px, plan(slots=5, size=150))["trades"]), ["1101", "2317"])
+        self.assertEqual([t[0] for t in P.simulate(DAYS, cs, px, plan(slots=5, size=50))["trades"]], ["2317"])
+
+    def test_no_disposition(self):
+        """當天收盤買看 DISP_TODAY、隔天開盤買看 DISP_NEXT；已持有的不受影響"""
+        px = {"1101": FLAT, "2317": FLAT}
+        cs = {DAYS[0]: [cand("1101", disp=P.DISP_TODAY), cand("2317", disp=P.DISP_NEXT)]}
+        self.assertEqual(len(P.simulate(DAYS, cs, px, plan())["trades"]), 2)
+        self.assertEqual([t[0] for t in P.simulate(DAYS, cs, px, plan(no_disp=True))["trades"]], ["2317"])
+        self.assertEqual([t[0] for t in P.simulate(DAYS, cs, px, plan(entry="open", no_disp=True))["trades"]], ["1101"])
+
+    def test_disp_flags(self):
+        periods = {("2025-03-03", "2025-03-04", "2025-03-17")}
+        self.assertEqual(P.disp_flags(periods, "2025-03-03", "2025-03-04"), P.DISP_NEXT)   # 3/3 收盤已公布、3/4 起處置
+        self.assertEqual(P.disp_flags(periods, "2025-03-10", "2025-03-11"), P.DISP_TODAY | P.DISP_NEXT)
+        self.assertEqual(P.disp_flags(periods, "2025-03-17", "2025-03-18"), P.DISP_TODAY)
+        self.assertEqual(P.disp_flags(periods, "2025-02-28", "2025-03-03"), 0)               # 還沒公布
+        late = {("2025-03-04", "2025-03-05", "2025-03-18")}
+        self.assertEqual(P.disp_flags(late, "2025-03-04", "2025-03-05"), P.DISP_NEXT)
+        self.assertEqual(P.disp_flags(late, "2025-03-03", "2025-03-04"), 0)
+
     def test_limit_down_delays_exit(self):
         p = prices([100.0, 100.0, 100.0, 90.0, 85.0, 85.0], flags=[0, 0, 0, R.LIMIT_DOWN, 0, 0])
         t = P.simulate(DAYS, {DAYS[0]: [cand("1101")]}, {"1101": p}, plan())["trades"][0]
@@ -179,6 +204,21 @@ class Simulate(unittest.TestCase):
             for ex in exits + P.SCREEN_EXITS[group]:
                 self.assertIn(ex, P.EXITS)
 
+    def test_equal_weight(self):
+        """月初等權買進兩檔：一檔每天 +1%、一檔不動；下個月初重新分配"""
+        up = prices([100.0 * 1.01 ** k for k in range(len(DAYS))])
+        px = {"1101": up, "2317": FLAT, "3008": up}
+        names = (P.REBAL,)
+        cs = {DAYS[0]: [cand("1101", names=names, size=10), cand("2317", names=names, size=80), cand("3008")],
+              DAYS[20]: [cand("2317", names=names, size=80)]}
+        eq = P.equal_weight(DAYS, cs, px)
+        self.assertEqual(eq[0], 1.0)
+        self.assertAlmostEqual(eq[20], (1.01 ** 20 + 1) / 2, places=4)
+        self.assertAlmostEqual(eq[-1], eq[20], places=4)   # 第二個月只有不動的那檔
+        eq = P.equal_weight(DAYS, cs, px, size=50)          # 只有市值前 50 大：第一個月只有 1101、第二個月沒有股票
+        self.assertAlmostEqual(eq[20], 1.01 ** 20, places=4)
+        self.assertAlmostEqual(eq[-1], eq[20], places=4)
+
     def test_data_end_keeps_position(self):
         px = {"1101": prices([100.0, 110.0, 120.0], n=3)}
         sim = P.simulate(DAYS[:3], {DAYS[0]: [cand("1101")]}, px, plan(hold=10, slots=1))
@@ -211,6 +251,14 @@ class Fundamentals(unittest.TestCase):
         m = F.latest(fund, "2330", "2025-11-15")                   # 2025 Q3：2024 Q4 ＋ 2025 Q1～Q3
         self.assertEqual((m["ttm_rev"], m["ttm_ni"]), (100 + 600, 10 + 60))
         self.assertEqual((m["gm"], m["om"]), (50.0, 20.0))
+
+    def test_size_ranks(self):
+        fund = {"2330": (["2025-05-16"], [{"eq": 1000}]), "2317": (["2025-05-16"], [{"eq": 3000}]),
+                "3008": (["2025-08-31"], [{"eq": 100000}]), "1101": (["2025-05-16"], [{"eq": -5}])}
+        val = {"2330": (20, 5.0, 1), "2317": (10, 1.0, 1), "3008": (10, 2.0, 1), "1101": (None, 1.0, 1),
+               "0050": (None, 1.0, 1)}
+        r = F.size_ranks(fund, val, "2025-06-02", keep=lambda c: not c.startswith("00"))
+        self.assertEqual(r, {"2330": 1, "2317": 2})   # 3008 季報還沒公布、1101 權益為負、0050 不是普通股
 
     def test_screen_bits(self):
         good = {"roe": 15, "om": 5, "debt": 40}
@@ -293,6 +341,9 @@ class Main(unittest.TestCase):
             res = json.loads((out / "portfolio_latest.json").read_text(encoding="utf-8"))
             self.assertEqual(len(res["rows"]), len(P.plans()))
             self.assertEqual(res["benchmark"]["all"]["total"], 0.0)
+            self.assertEqual(set(res["benchmark_ew"]), {u for u, _ in P.SIZE_LIST})
+            self.assertIsNotNone(res["benchmark_ew"]["全部"]["all"]["total"])
+            self.assertIn(P.EW_LABEL, (out / "portfolio_latest.md").read_text(encoding="utf-8"))
             self.assertTrue(any(r["trades"]["n"] for r in res["rows"]))
             self.assertIn("投資組合回測", (out / "portfolio_latest.md").read_text(encoding="utf-8"))
 
