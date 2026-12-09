@@ -87,15 +87,20 @@ jobs:
         id: build
         run: python scripts/report.py
 
+      # 策略選股（網頁「策略選股」區塊、排程任務讀的名單）：照 portfolio.py 的回測規則模擬持有；失敗也照樣發布網頁
+      - name: 策略選股
+        continue-on-error: true
+        run: python scripts/screener.py
+
       - name: 提交報告資料
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add site/data/days
+          git add site/data/days site/data/screener
           if git diff --cached --quiet; then
             echo "沒有新報告"
           else
-            git commit -m "$(bash scripts/commit_message.sh report site/data/days)"
+            git commit -m "$(bash scripts/commit_message.sh report site/data)"
             for i in 1 2 3; do git pull --rebase && git push && break; [ $i = 3 ] && exit 1; sleep 30; done
           fi
 

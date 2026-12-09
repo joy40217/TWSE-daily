@@ -194,6 +194,12 @@ button.more:hover { text-decoration: underline; }
 }
 .links button.watch.on { color: var(--trust); border-color: currentColor; }
 button.unwatch { font: inherit; color: var(--muted); background: none; border: 0; cursor: pointer; padding: 0 4px; }
+/* 策略選股：加入自選的星號、規則說明 */
+button.star { font: inherit; font-size: 16px; line-height: 1; color: var(--muted); background: none; border: 0; cursor: pointer; padding: 0 4px; }
+button.star:hover, button.star.on { color: var(--trust); }
+.rules { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; font-size: 13px; margin: 8px 0 10px; }
+.rules dt { color: var(--muted); }
+.rules dd { margin: 0; }
 button.unwatch:hover { color: var(--up); }
 /* 同業比較：可以排序的欄位標題、目前這一檔 */
 th button.sort { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; white-space: nowrap; }

@@ -350,6 +350,89 @@ $("flagged").addEventListener("click", (e) => {
   b.setAttribute("aria-expanded", String(!open));
 });
 
+// 策略選股：data/screener/<年>/<日期>.json（scripts/screener.py 每天收盤後產生）。
+// 每個策略照回測規則模擬持有（最多 10 檔），列出明天開盤要買的、今天出場的、目前持有的
+const screenerCache = {};
+let screenerTab = null;
+
+function loadScreener(d) {
+  screenerCache[d] ??= getJSON(`data/screener/${d.slice(0, 4)}/${d}.json`);
+  return screenerCache[d];
+}
+
+const pct1 = (v) => `<span class="${tone(v)}">${signed(v, 1)}</span>`;
+const starButton = (code) => {
+  const on = loadWatchlist().includes(code);
+  const label = on ? "從自選移除" : "加入自選";
+  return `<button type="button" class="star${on ? " on" : ""}" data-watch="${esc(code)}" aria-pressed="${on}" ` +
+    `aria-label="${label} ${esc(code)}" title="${label}">${on ? "★" : "☆"}</button>`;
+};
+
+function regimeText(m) {
+  const name = { "上市": "加權指數", "上櫃": "櫃買指數" };
+  return Object.entries(m).map(([k, x]) => x.up == null ? `${name[k]}資料不足` :
+    `${name[k]} ${nf(x.close, 2)}（60 日均線 ${nf(x.ma60, 2)}，<b class="${x.up ? "up" : "down"}">${x.up ? "之上" : "之下"}</b>）`).join("　");
+}
+
+const screenerFlags = (x, filter) => [
+  ...(filter && x.regime === "down" ? [`<span class="badge info">大盤在季線下</span>`] : []),
+  ...(x.unsold ? [`<span class="badge alert">該賣但賣不掉</span>`] : []),
+  ...(x.disposition ? [`<span class="badge alert">處置中</span>`] : x.disposition_next ? [`<span class="badge alert">明天起處置</span>`] : []),
+  ...(x.notice ? [`<span class="badge warn">注意股</span>`] : []),
+].join(" ") || `<span class="muted">—</span>`;
+
+async function renderScreener(d) {
+  const el = $("screener");
+  let r;
+  try {
+    r = await loadScreener(d);
+  } catch {
+    if (current !== d) return;
+    el.innerHTML = `<h2>策略選股</h2><div class="empty">這天沒有策略選股資料（2026-12-09 起每天收盤後產生）。</div>`;
+    return;
+  }
+  if (current !== d) return;
+  const list = r.strategies;
+  if (!list.some((x) => x.id === screenerTab)) screenerTab = list[0].id;
+  const s = list.find((x) => x.id === screenerTab);
+  const tabs = list.map((x) => {
+    const n = x.buys.length + x.sells.length;
+    return `<button type="button" data-screener="${esc(x.id)}" class="${x.id === screenerTab ? "on" : ""}">${esc(x.title)}` +
+      `${n ? `（買 ${x.buys.length}・賣 ${x.sells.length}）` : ""}</button>`;
+  }).join("");
+  const flags = ["提醒", (x) => screenerFlags(x, s.filter)];
+  const star = ["自選", (x) => starButton(x.code)];
+  const feat = [["20 日漲幅%", (x) => pct1(x.ret20)], ["營收年增%", (x) => pct1(x.yoy)],
+    ...(s.id === "breakout_vol" ? [["量比", (x) => nf(x.vol_ratio, 2)]] : []), ["市值排名", (x) => nf(x.size)]];
+  const held = [["買進日", (x) => x.entry.slice(5)], ["買進價", (x) => nf(x.entry_price, 2)], ["報酬%", (x) => pct1(x.ret)],
+    ["持有天數", (x) => nf(x.days)]];
+  const holdCols = [...STOCK_COLS, ["買進日", (x) => x.entry.slice(5)], ["買進價", (x) => nf(x.entry_price, 2)],
+    ["報酬%", (x) => pct1(x.ret)], ["持有天數", (x) => nf(x.days)],
+    s.holdings.some((x) => x.trail_price != null) ? ["停利線", (x) => nf(x.trail_price, 2)] : ["剩幾天", (x) => nf(x.days_left)],
+    flags, star];
+  const b = s.backtest, bm = r.benchmark;
+  el.innerHTML = `<div class="panel-head"><h2>策略選股</h2><div class="tabs">${tabs}</div></div>` +
+    `<p class="note">大盤：${regimeText(r.market)}</p>` +
+    `<dl class="rules">` +
+    `<dt>進場</dt><dd>${esc(s.desc)}；隔天開盤買</dd>` +
+    `<dt>範圍</dt><dd>市值前 ${s.size} 大的上市櫃普通股，前 20 日平均成交量 ≥ ${nf(r.min_lots)} 張；最多同時持有 ${s.slots} 檔、每檔一成資金，` +
+    `同一天太多檔時${esc(s.rank)}</dd>` +
+    `<dt>出場</dt><dd>${esc(s.exit_text)}；跌停或停牌賣不掉就隔天再賣</dd>` +
+    `<dt>大盤濾網</dt><dd>${s.filter ? "有：股票所屬的大盤（上市看加權指數、上櫃看櫃買指數）收在 60 日均線之下時不開新倉" : "沒有"}</dd>` +
+    `<dt>回測</dt><dd>年化 ${nf(b.cagr, 1)}%、最大回撤 ${nf(b.mdd, 1)}%、夏普值 訓練期 ${nf(b.sharpe_train, 2)} → 驗證期 ${nf(b.sharpe_test, 2)}` +
+    `（0050 同期：年化 ${nf(bm.cagr, 1)}%、最大回撤 ${nf(bm.mdd, 1)}%、夏普值 ${nf(bm.sharpe_train, 2)} → ${nf(bm.sharpe_test, 2)}）</dd>` +
+    `<dt>模擬</dt><dd>${r.start} 收盤空手開始，到這天報酬 ${pct1(s.equity)}%、已出場 ${nf(s.closed)} 筆</dd>` +
+    `</dl>` +
+    `<h3>明天（${r.next_day.slice(5)}）開盤買進</h3>${table(s.buys, [...STOCK_COLS, ...feat, flags, star], "沒有要買的", SHOW)}` +
+    `<h3 class="gap">出場（回測在今天收盤賣出）</h3>${table(s.sells, [...STOCK_COLS, ...held, ["原因", (x) => esc(x.reason)], star], "沒有要賣的", SHOW)}` +
+    `<h3 class="gap">持有中（${s.holdings.length}/${s.slots}）</h3>${table(s.holdings, holdCols, "目前空手", SHOW)}` +
+    `<h3 class="gap">今天符合進場條件（${s.signals.length}）</h3>` +
+    table(s.signals, [...STOCK_COLS, ...feat, flags, star], "今天沒有符合的股票", SHOW) +
+    `<p class="note">符合條件但沒買，是因為已經持有、滿 ${s.slots} 檔或大盤濾網。開盤漲停買不到的，回測就不買。` +
+    `報酬含配息；出場的已扣手續費、證交稅、滑價，持有中的未扣。停利線是收盤跌破就賣的價格。${esc(r.backtest_note)}。回測試了很多組條件才挑出這幾組，表現難免偏樂觀；` +
+    `每天的名單都會保存下來，之後可以用真實走勢檢驗。市值排名 ≈ 股價淨值比 × 最新已公布的股東權益。按 ☆ 加入自選（只存在這個瀏覽器）。本區不構成投資建議。</p>`;
+}
+
 // 自選股：清單只存在這個瀏覽器；固定顯示最新交易日（個股摘要），不跟著上方選的日期變
 async function renderWatchlist() {
   const codes = loadWatchlist();
@@ -358,14 +441,19 @@ async function renderWatchlist() {
     el.innerHTML = `<h2>自選股</h2><p class="note">還沒有自選股：在個股頁按「☆ 加入自選」。清單只存在這個瀏覽器，不會上傳，換瀏覽器或清除網站資料就會不見。</p>`;
     return;
   }
-  const [briefs, report] = await Promise.all([
+  const [briefs, report, screen] = await Promise.all([
     Promise.all(codes.map((c) => getJSON(`data/summary/${encodeURIComponent(c)}.json`).catch(() => null))),
     loadDay(dates[dates.length - 1]).catch(() => null),
+    loadScreener(dates[dates.length - 1]).catch(() => null),
   ]);
   // 最新報告的技術訊號（只有上市股票，而且每種只列成交金額前 20 檔）
   const hits = {};
   for (const [k, label] of SIGNALS) {
     for (const x of report?.signals?.[k]?.items || []) (hits[x.code] ??= []).push([label, k.includes("low") || k.includes("down") || k === "death" ? "down" : "up"]);
+  }
+  for (const s of screen?.strategies || []) {
+    for (const x of s.buys) (hits[x.code] ??= []).push([`策略買進：${s.title}`, "up"]);
+    for (const x of s.sells) (hits[x.code] ??= []).push([`策略賣出：${s.title}`, "down"]);
   }
   const rows = codes.map((c, i) => {
     const b = briefs[i];
@@ -384,7 +472,7 @@ async function renderWatchlist() {
   el.innerHTML = `<div class="panel-head"><h2>自選股</h2><div class="legend">${day ? `${day} 收盤` : ""}</div></div>` +
     `<div class="table-scroll"><table><thead><tr><th>代號</th><th>名稱</th><th>收盤</th><th>漲跌%</th><th>外資（張）</th><th>投信（張）</th><th class="flags">訊號、提醒</th><th></th></tr></thead>` +
     `<tbody>${rows}</tbody></table></div>` +
-    `<p class="note">清單只存在這個瀏覽器，不會上傳。顯示最新交易日的資料；技術訊號只有上市股票，而且只比對報告列出的前 20 檔。在個股頁按「★ 已加入自選」可以移除。</p>`;
+    `<p class="note">清單只存在這個瀏覽器，不會上傳。顯示最新交易日的資料；技術訊號只有上市股票，而且只比對報告列出的前 20 檔；「策略買進」「策略賣出」是策略選股明天開盤要買、要賣的。在個股頁按「★ 已加入自選」可以移除。</p>`;
 }
 
 // ---- 日期切換 ----
@@ -407,6 +495,7 @@ async function go(d) {
     renderLists(r);
     renderRevenue(r);
     renderSignals(r);
+    renderScreener(d);
     renderSectors(r);
     renderFlagged(r);
     renderExRights(r);
@@ -455,11 +544,28 @@ async function init() {
     revenueTab = b.dataset.revenue;
     renderRevenue(await loadDay(current));
   });
+  $("screener").addEventListener("click", (e) => {
+    const t = e.target.closest("[data-screener]");
+    if (t) {
+      screenerTab = t.dataset.screener;
+      return void renderScreener(current);
+    }
+    const w = e.target.closest("[data-watch]");
+    if (!w) return;
+    const code = w.dataset.watch, list = loadWatchlist();
+    if (!saveWatchlist(list.includes(code) ? list.filter((c) => c !== code) : [...list, code])) {
+      w.title = "這個瀏覽器不能儲存（例如無痕視窗）";
+      return;
+    }
+    renderScreener(current);
+    renderWatchlist();
+  });
   $("watchlist").addEventListener("click", (e) => {
     const b = e.target.closest("[data-unwatch]");
     if (!b) return;
     saveWatchlist(loadWatchlist().filter((c) => c !== b.dataset.unwatch));
     renderWatchlist();
+    if (current) renderScreener(current);
   });
   renderWatchlist();
   window.addEventListener("hashchange", () => go(location.hash.slice(1)));

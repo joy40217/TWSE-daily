@@ -128,7 +128,12 @@ def run_year(job):
     - 每檔每天的價格：{代號: (收盤倍數, 開盤 ÷ 收盤, 旗標)}（reliability.price_rows，只含這一年的交易日）"""
     root, cal, i0, i1, end_i, min_lots = job
     t0 = time.perf_counter()
-    store = S.Store(Path(root))
+    out, prices = candidates(S.Store(Path(root)), cal, i0, i1, end_i, min_lots)
+    return cal[i0], out, prices, time.perf_counter() - t0
+
+
+def candidates(store, cal, i0, i1, end_i, min_lots, on_series=None):
+    """cal[i0]～cal[i1] 的 (候選股票, 每檔每天的價格)（見 run_year）；on_series(代號, s) 每檔呼叫一次（策略選股用來取原始價格）"""
     names = frozenset(e[0] for _, entries, _ in GROUPS for e in entries)
     fund = F.load(store, int(cal[i0][:4]), int(cal[i1][:4]))
     prices, revs, vals, sizes = {}, [None], {}, {}
@@ -136,6 +141,8 @@ def run_year(job):
     def grab(code, s, days, lo, hi, rev):
         prices[code] = R.price_rows(s, days, lo, hi)
         revs[0] = rev
+        if on_series:
+            on_series(code, s)
 
     month_start = {cal[i] for i in range(i0, i1 + 1) if F.is_month_start(cal[i], cal[i - 1] if i else None)}
     disp = disposition_periods(store, cal[max(0, i0 - 40):min(len(cal), i1 + 3)])
@@ -155,7 +162,7 @@ def run_year(job):
         bits = F.screen_bits(m, F.yoy_avg3(revs[0], code, t), vals[t].get(code, (None,))[0])
         out.append((t, code, reg, hit, st["feat"]["yoy"], st["feat"]["ret20"], bits, m["roe"] if m else None,
                     sizes[t].get(code), disp_flags(disp.get(code, ()), t, nxt[t])))
-    return cal[i0], out, prices, time.perf_counter() - t0
+    return out, prices
 
 
 def disposition_periods(store, days):
@@ -258,7 +265,9 @@ def simulate(days, cands, prices, plan, cost=(R.FEE, R.TAX), slip=SLIP):
     plan：{'name', 'entry': 'close'／'open', 'slots', 'filter', 'screen_bit', 'size'（市值前幾大，0＝不限）,
            'no_disp'（處置股不買）, 'rebalance',
            'hold', 'stop', 'trail', 'take'（% 或 None）, 'mask'}
-    -> {'equity': 每天收盤的總資產（起始 1）, 'exposure': 每天持股市值比例, 'trades': [(代號, 買進日, 賣出日, 報酬 %, 天數)]}"""
+    -> {'equity': 每天收盤的總資產（起始 1）, 'exposure': 每天持股市值比例, 'trades': [(代號, 買進日, 賣出日, 報酬 %, 天數)],
+        最後一天收盤後的狀態（策略選股用）：'positions': {代號: Position}, 'cash', 'pending': 隔天開盤要買的候選名單,
+        'unsold': 最後一天該賣但跌停或停牌賣不掉的代號}"""
     fee, tax, sl = cost[0] / 100, cost[1] / 100, slip / 100
     entry_j = 0 if plan["entry"] == "close" else 1
     blocked = R.LIMIT_UP if plan["entry"] == "close" else R.LIMIT_UP_OPEN | R.NOT_TRADED
@@ -268,7 +277,7 @@ def simulate(days, cands, prices, plan, cost=(R.FEE, R.TAX), slip=SLIP):
     bit, rebal, size = plan.get("screen_bit") or 0, plan.get("rebalance", False), plan.get("size") or 0
     dbit = (DISP_TODAY if entry_j == 0 else DISP_NEXT) if plan.get("no_disp") else 0
     cash, pos, equity, exposure, trades = 1.0, {}, [], [], []
-    pending, prev_eq = [], 1.0
+    pending, prev_eq, unsold = [], 1.0, set()
 
     def ok_cand(c):
         return (name in c[2] and (not flt or c[1] == "up") and (not bit or c[5] & bit) and in_size(c, size)
@@ -313,6 +322,7 @@ def simulate(days, cands, prices, plan, cost=(R.FEE, R.TAX), slip=SLIP):
             pending = []
         today = cands.get(d, ())
         target = None
+        unsold = set()
         if rebal and today:   # 每月換股：名單＝依序能買的前 slots 檔（已持有的直接算進去）
             target = []
             for c in today:
@@ -340,6 +350,8 @@ def simulate(days, cands, prices, plan, cost=(R.FEE, R.TAX), slip=SLIP):
                 p.peak = max(p.peak, c)
             if want and not f & (R.NOT_TRADED | R.LIMIT_DOWN):   # 跌停收盤或停牌賣不掉，隔天再賣
                 sell(code, p, i, d)
+            elif want:
+                unsold.add(code)
         value = sum(p.units * p.level for p in pos.values())
         lst = today if not rebal else [c for c in today if target and c[0] in target]
         if plan["entry"] == "close":
@@ -350,7 +362,8 @@ def simulate(days, cands, prices, plan, cost=(R.FEE, R.TAX), slip=SLIP):
         prev_eq = cash + value
         equity.append(prev_eq)
         exposure.append(value / prev_eq if prev_eq else 0.0)
-    return {"equity": equity, "exposure": exposure, "trades": trades}
+    return {"equity": equity, "exposure": exposure, "trades": trades,
+            "positions": pos, "cash": cash, "pending": pending, "unsold": unsold}
 
 
 # ---------------------------------------------------------------- 績效
