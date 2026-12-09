@@ -91,7 +91,7 @@ class Simulate(unittest.TestCase):
     def test_hold_and_cost(self):
         sim = P.simulate(DAYS, {DAYS[0]: [cand("1101")]}, {"1101": FLAT}, plan(slots=1))
         self.assertEqual(len(sim["trades"]), 1)
-        code, entry, exit_day, ret, held = sim["trades"][0]
+        code, entry, exit_day, ret, held, why = sim["trades"][0]
         self.assertEqual((code, entry, exit_day, held), ("1101", DAYS[0], DAYS[3], 3))
         self.assertAlmostEqual(ret, (ROUND_TRIP - 1) * 100, places=2)
         self.assertAlmostEqual(sim["equity"][-1], ROUND_TRIP, places=6)
@@ -101,7 +101,7 @@ class Simulate(unittest.TestCase):
     def test_open_entry_counts_entry_day_as_day_one(self):
         p = prices([100.0, 100.0, 100.0, 120.0, 120.0], opens=[100.0, 100.0, 0, 0, 0])
         sim = P.simulate(DAYS, {DAYS[0]: [cand("1101")]}, {"1101": p}, plan(entry="open", slots=1))
-        code, entry, exit_day, ret, held = sim["trades"][0]
+        code, entry, exit_day, ret, held, why = sim["trades"][0]
         self.assertEqual((entry, exit_day, held), (DAYS[1], DAYS[3], 3))
         self.assertAlmostEqual(ret, (1.2 * ROUND_TRIP - 1) * 100, places=2)
         blocked = prices([100.0] * 5, flags=[0, R.LIMIT_UP_OPEN, 0, 0, 0])
@@ -174,6 +174,31 @@ class Simulate(unittest.TestCase):
         self.assertEqual(P.simulate(DAYS, cs, px, plan(hold=8, mask=R.BELOW_MA20))["trades"][0][4], 1)
         self.assertEqual(P.simulate(DAYS, cs, px, plan(hold=8, mask=TA.BLACK3))["trades"][0][4], 8)
         self.assertEqual(P.simulate(DAYS, cs, px, plan(hold=8))["trades"][0][4], 8)
+
+    def test_exit_reasons(self):
+        px = {"1101": prices([100.0, 95.0, 89.0, 89.0, 89.0] + [89.0] * 5, flags=[0, R.BELOW_MA20] + [0] * 8)}
+        cs = {DAYS[0]: [cand("1101")]}
+        why = lambda **kw: P.simulate(DAYS, cs, px, plan(**kw))["trades"][0][5]   # noqa: E731
+        self.assertEqual(why(hold=8, stop=10), "stop")
+        self.assertEqual(why(hold=8, mask=R.BELOW_MA20), "mask")
+        self.assertEqual(why(hold=8), "hold")
+        self.assertEqual(why(hold=8, trail=10), "trail")
+        self.assertEqual(set(P.EXIT_REASON), {"hold", "stop", "trail", "take", "mask", "rebal", "idle"})
+
+    def test_long_suspension_exits_at_last_close(self):
+        """停牌（下市）連續 IDLE_EXIT 天就以最後收盤價出場；停牌期間該賣也賣不掉的列在 unsold"""
+        px = {"1101": prices([100.0, 90.0] + [90.0] * (P.IDLE_EXIT + 1),   # 第 2 天起停牌（收盤倍數 1）
+                             flags=[0, 0] + [R.NOT_TRADED] * (P.IDLE_EXIT + 1))}
+        sim = P.simulate(DAYS, {DAYS[0]: [cand("1101")]}, px, plan(hold=10 ** 6))
+        code, entry, out, ret, held, why = sim["trades"][0]
+        self.assertEqual((out, held, why), (DAYS[1 + P.IDLE_EXIT], 1 + P.IDLE_EXIT, "idle"))
+        self.assertAlmostEqual(ret, (0.9 * ROUND_TRIP - 1) * 100, places=2)
+        # 停牌期間碰到持有上限：該賣但賣不掉，到第 IDLE_EXIT 天才出場
+        sim = P.simulate(DAYS[:6], {DAYS[0]: [cand("1101")]}, {k: tuple(a[:6] for a in v) for k, v in px.items()},
+                         plan(hold=3))
+        self.assertEqual(sim["trades"], [])
+        self.assertEqual(sim["unsold"], {"1101"})
+        self.assertEqual(list(sim["positions"]), ["1101"])
 
     def test_trailing_stop_and_take_profit(self):
         px = {"1101": prices([100.0, 110.0, 120.0, 105.0, 101.0, 130.0] + [130.0] * 4)}

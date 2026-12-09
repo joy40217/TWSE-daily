@@ -218,13 +218,13 @@ function table(items, cols, emptyText = "沒有資料", limit = 0) {
 const SHOW = 10;   // 排行先顯示幾檔（報告裡存 20 檔）
 const panel = (title, items, cols, emptyText) => `<div class="panel"><h3>${title}</h3>${table(items, cols, emptyText, SHOW)}</div>`;
 
-// 「顯示全部」：展開或收起所在的 panel
+// 「顯示全部」：展開或收起按鈕上方的那一個表格（策略選股一個 panel 裡有好幾個表格）
 document.addEventListener("click", (e) => {
   const b = e.target.closest("button.more");
-  if (!b) return;
-  const p = b.closest(".panel");
-  const open = p.classList.toggle("expanded");
-  b.textContent = open ? `只顯示前 ${SHOW} 檔` : `顯示全部 ${p.querySelectorAll("tbody tr").length} 檔`;
+  const box = b?.previousElementSibling;
+  if (!box?.classList.contains("table-scroll")) return;
+  const open = box.classList.toggle("expanded");
+  b.textContent = open ? `只顯示前 ${SHOW} 檔` : `顯示全部 ${box.querySelectorAll("tbody tr").length} 檔`;
 });
 
 function renderLists(r) {
@@ -376,6 +376,7 @@ function regimeText(m) {
 
 const screenerFlags = (x, filter) => [
   ...(filter && x.regime === "down" ? [`<span class="badge info">大盤在季線下</span>`] : []),
+  ...(x.idle ? [`<span class="badge alert">停牌 ${x.idle} 天</span>`] : []),
   ...(x.unsold ? [`<span class="badge alert">該賣但賣不掉</span>`] : []),
   ...(x.disposition ? [`<span class="badge alert">處置中</span>`] : x.disposition_next ? [`<span class="badge alert">明天起處置</span>`] : []),
   ...(x.notice ? [`<span class="badge warn">注意股</span>`] : []),
@@ -429,6 +430,7 @@ async function renderScreener(d) {
     `<h3 class="gap">今天符合進場條件（${s.signals.length}）</h3>` +
     table(s.signals, [...STOCK_COLS, ...feat, flags, star], "今天沒有符合的股票", SHOW) +
     `<p class="note">符合條件但沒買，是因為已經持有、滿 ${s.slots} 檔或大盤濾網。開盤漲停買不到的，回測就不買。` +
+    `跌停或停牌賣不掉的隔天再賣，停牌滿 20 個交易日以最後收盤價出場。` +
     `報酬含配息；出場的已扣手續費、證交稅、滑價，持有中的未扣。停利線是收盤跌破就賣的價格。${esc(r.backtest_note)}。回測試了很多組條件才挑出這幾組，表現難免偏樂觀；` +
     `每天的名單都會保存下來，之後可以用真實走勢檢驗。市值排名 ≈ 股價淨值比 × 最新已公布的股東權益。按 ☆ 加入自選（只存在這個瀏覽器）。本區不構成投資建議。</p>`;
 }

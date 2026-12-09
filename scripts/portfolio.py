@@ -116,6 +116,10 @@ RANK_KEY = {"yoy": 3, "ret20": 4, "roe": 6}
 RANK_WORD = {("yoy", True): "營收年增率高的優先", ("ret20", True): "20 日漲幅大的優先", ("ret20", False): "20 日跌幅大的優先",
              ("roe", True): "ROE 高的優先"}
 NO_EXIT = _exit(10 ** 9)
+IDLE_EXIT = 20   # 連續這麼多個交易日沒有成交（長期停牌、下市），就以最後收盤價出場，不然會永遠佔一個名額
+# 出場原因（trades 的第 6 欄）
+EXIT_REASON = {"hold": "持有滿 {hold} 天", "stop": "停損 {stop}%", "trail": "從最高收盤回落 {trail}%",
+               "take": "停利 {take}%", "mask": "技術指標出場", "rebal": "每月換股剔除", "idle": f"停牌 {IDLE_EXIT} 天"}
 EW_LABEL = "等權持有"
 
 
@@ -163,6 +167,39 @@ def candidates(store, cal, i0, i1, end_i, min_lots, on_series=None):
         out.append((t, code, reg, hit, st["feat"]["yoy"], st["feat"]["ret20"], bits, m["roe"] if m else None,
                     sizes[t].get(code), disp_flags(disp.get(code, ()), t, nxt[t])))
     return out, prices
+
+
+def load_candidates(root, cal, start_i, end_i, min_lots, workers=2, log=True):
+    """cal[start_i]～cal[end_i] 一年一段（workers 個程序同時跑）產生候選股票與價格，接成整段
+    -> ({日期: [候選股票, ...]}, {代號: (收盤倍數, 開盤 ÷ 收盤, 旗標)，每個都跟 cal[start_i:end_i + 1] 一樣長})"""
+    jobs = []
+    for year in sorted({d[:4] for d in cal[start_i:end_i + 1]}):
+        i0 = max(start_i, bisect.bisect_left(cal, f"{year}-01-01"))
+        i1 = min(end_i, bisect.bisect_right(cal, f"{year}-12-31") - 1)
+        jobs.append((str(root), cal[:end_i + 1], i0, i1, end_i, min_lots))
+    days = cal[start_i:end_i + 1]
+    n = len(days)
+    cands, prices = {}, {}
+
+    def merge(results):
+        for first_day, rows, pr, sec in results:
+            for t, *c in rows:
+                cands.setdefault(t, []).append(tuple(c))
+            off = days.index(first_day)
+            for code, (r, o, f) in pr.items():
+                if code not in prices:
+                    prices[code] = (array("f", [1.0]) * n, array("f", [0.0]) * n, array("H", [R.NOT_TRADED]) * n)
+                full = prices[code]
+                full[0][off:off + len(r)], full[1][off:off + len(o)], full[2][off:off + len(f)] = r, o, f
+            if log:
+                print(f"  {first_day[:4]} {len(rows):,} 筆 {sec:.0f}s", file=sys.stderr, flush=True)
+
+    if workers <= 1 or len(jobs) == 1:
+        merge(map(run_year, jobs))
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            merge(pool.map(run_year, jobs))
+    return cands, prices
 
 
 def disposition_periods(store, days):
@@ -250,13 +287,14 @@ def bench_stats(days, eq, train, test):
 # ---------------------------------------------------------------- 模擬
 
 class Position:
-    __slots__ = ("code", "si", "ej", "units", "cost", "entry", "px", "level", "last", "peak")
+    __slots__ = ("code", "si", "ej", "units", "cost", "entry", "px", "level", "last", "peak", "idle")
 
     def __init__(self, code, si, ej, units, cost, entry, px, level, last):
         self.code, self.si, self.ej = code, si, ej   # si：訊號那天在 days 的位置；ej：買進那天是第幾天（0 或 1）
         self.units, self.cost, self.entry = units, cost, entry
         self.px, self.level, self.last = px, level, last   # 買進價、最新收盤價（以訊號當天收盤為 1）、更新到哪一天
         self.peak = max(px, level)                          # 持有期間最高收盤（移動停利用）
+        self.idle = 0                                       # 連續幾個交易日沒有成交
 
 
 def simulate(days, cands, prices, plan, cost=(R.FEE, R.TAX), slip=SLIP):
@@ -265,7 +303,8 @@ def simulate(days, cands, prices, plan, cost=(R.FEE, R.TAX), slip=SLIP):
     plan：{'name', 'entry': 'close'／'open', 'slots', 'filter', 'screen_bit', 'size'（市值前幾大，0＝不限）,
            'no_disp'（處置股不買）, 'rebalance',
            'hold', 'stop', 'trail', 'take'（% 或 None）, 'mask'}
-    -> {'equity': 每天收盤的總資產（起始 1）, 'exposure': 每天持股市值比例, 'trades': [(代號, 買進日, 賣出日, 報酬 %, 天數)],
+    -> {'equity': 每天收盤的總資產（起始 1）, 'exposure': 每天持股市值比例,
+        'trades': [(代號, 買進日, 賣出日, 報酬 %, 天數, 出場原因（EXIT_REASON 的鍵）)],
         最後一天收盤後的狀態（策略選股用）：'positions': {代號: Position}, 'cash', 'pending': 隔天開盤要買的候選名單,
         'unsold': 最後一天該賣但跌停或停牌賣不掉的代號}"""
     fee, tax, sl = cost[0] / 100, cost[1] / 100, slip / 100
@@ -309,11 +348,11 @@ def simulate(days, cands, prices, plan, cost=(R.FEE, R.TAX), slip=SLIP):
             cash -= amt
             pos[code] = Position(code, si, entry_j, units, amt, days[i], px, level, i)
 
-    def sell(code, p, i, d):
+    def sell(code, p, i, d, why):
         nonlocal cash
         got = p.units * p.level * (1 - sl) * (1 - fee - tax)
         cash += got
-        trades.append((code, p.entry, d, round((got / p.cost - 1) * 100, 3), i - p.si))
+        trades.append((code, p.entry, d, round((got / p.cost - 1) * 100, 3), i - p.si, why))
         del pos[code]
 
     for i, d in enumerate(days):
@@ -339,18 +378,23 @@ def simulate(days, cands, prices, plan, cost=(R.FEE, R.TAX), slip=SLIP):
                 p.last = i
             f, j, c = flags[i], i - p.si, p.level
             if rebal:
-                want = target is not None and code not in target
+                why = "rebal" if target is not None and code not in target else None
             else:
-                want = (j >= hold   # 兩種進場都剛好是第 j 天（隔天開盤買的買進當天是 j＝1）
-                        or (stop is not None and c <= p.px * (1 - stop / 100))
-                        or (trail is not None and c <= p.peak * (1 - trail / 100))
-                        or (take is not None and c >= p.px * (1 + take / 100))
-                        or (j > p.ej and bool(f & mask)))
-            if not f & R.NOT_TRADED:
+                why = ("hold" if j >= hold   # 兩種進場都剛好是第 j 天（隔天開盤買的買進當天是 j＝1）
+                       else "stop" if stop is not None and c <= p.px * (1 - stop / 100)
+                       else "trail" if trail is not None and c <= p.peak * (1 - trail / 100)
+                       else "take" if take is not None and c >= p.px * (1 + take / 100)
+                       else "mask" if j > p.ej and f & mask else None)
+            if f & R.NOT_TRADED:
+                p.idle += 1
+            else:
+                p.idle = 0
                 p.peak = max(p.peak, c)
-            if want and not f & (R.NOT_TRADED | R.LIMIT_DOWN):   # 跌停收盤或停牌賣不掉，隔天再賣
-                sell(code, p, i, d)
-            elif want:
+            if p.idle >= IDLE_EXIT:   # 長期停牌、下市：以最後收盤價出場
+                sell(code, p, i, d, "idle")
+            elif why and not f & (R.NOT_TRADED | R.LIMIT_DOWN):   # 跌停收盤或停牌賣不掉，隔天再賣
+                sell(code, p, i, d, why)
+            elif why:
                 unsold.add(code)
         value = sum(p.units * p.level for p in pos.values())
         lst = today if not rebal else [c for c in today if target and c[0] in target]
@@ -809,26 +853,8 @@ def main(argv=None):
     start_i = bisect.bisect_left(cal, args.start or cal[0])
     if end_i < start_i:
         raise SystemExit(f"{args.start}～{end} 沒有交易日")
-    jobs = []
-    for year in sorted({d[:4] for d in cal[start_i:end_i + 1]}):
-        i0 = max(start_i, bisect.bisect_left(cal, f"{year}-01-01"))
-        i1 = min(end_i, bisect.bisect_right(cal, f"{year}-12-31") - 1)
-        jobs.append((args.data, cal[:end_i + 1], i0, i1, end_i, args.min_lots))
-
     days = cal[start_i:end_i + 1]
-    n = len(days)
-    cands, prices = {}, {}
-    with ProcessPoolExecutor(max_workers=max(1, args.workers)) as pool:
-        for first_day, rows, pr, sec in pool.map(run_year, jobs):
-            for t, *c in rows:
-                cands.setdefault(t, []).append(tuple(c))
-            off = days.index(first_day)
-            for code, (r, o, f) in pr.items():
-                if code not in prices:
-                    prices[code] = (array("f", [1.0]) * n, array("f", [0.0]) * n, array("H", [R.NOT_TRADED]) * n)
-                full = prices[code]
-                full[0][off:off + len(r)], full[1][off:off + len(o)], full[2][off:off + len(f)] = r, o, f
-            print(f"  {first_day[:4]} {len(rows):,} 筆 {sec:.0f}s", file=sys.stderr, flush=True)
+    cands, prices = load_candidates(args.data, cal, start_i, end_i, args.min_lots, args.workers)
 
     cost = (args.fee, args.tax)
     rows = evaluate(days, cands, prices, args.split, cost, args.slip, slots)
@@ -844,7 +870,7 @@ def main(argv=None):
            "exits": EXITS,
            "rule": f"上市櫃普通股、前 20 日平均成交量至少 {args.min_lots} 張。資金分成 N 份、同一檔不重複持有；"
                    f"手續費買賣各 {args.fee}%、證交稅 {args.tax}%、滑價買賣各 {args.slip}%；還原權息；"
-                   "收盤漲停（或隔天開盤漲停）買不到、跌停賣不掉；大盤濾網＝所屬大盤在 60 日均線下不開新倉。"
+                   f"收盤漲停（或隔天開盤漲停）買不到、跌停賣不掉、連續停牌 {IDLE_EXIT} 天以最後收盤價出場；大盤濾網＝所屬大盤在 60 日均線下不開新倉。"
                    "順勢的進場條件配順勢的出場條件、逆勢（跌深反彈）配短天期的出場條件；"
                    "基本面篩選的季報從法定公布期限隔天起才用；選股範圍的市值＝股價淨值比 × 最新已公布的權益；"
                    "處置股不買＝買進那天在處置期間就不買；沒考慮處置股的分盤交易與預收款、全額交割股、成交量占比。",

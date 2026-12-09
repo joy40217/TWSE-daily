@@ -148,6 +148,35 @@ class Screen(unittest.TestCase):
         self.assertEqual(res["start"], DAYS[-2])
         self.assertEqual(self.strategy("breakout_vol", res)["holdings"], [])
 
+    def test_chunks_across_years(self):
+        """模擬期間跨年時一年一段產生候選股票、接起來，結果跟只模擬最近一段一樣（之前都沒有訊號）"""
+        res = SC.screen(SC.S.Store(self.root), min_lots=0, start=DAYS[0], workers=2)
+        self.assertEqual(res["start"], DAYS[0])
+        for a, b in zip(res["strategies"], self.res["strategies"]):
+            for k in ("buys", "sells", "holdings", "signals", "trades"):
+                self.assertEqual(a[k], b[k], (a["id"], k))
+
+    def test_missing_valuation(self):
+        """當天還沒有本益比、淨值比（上市或上櫃）就不產生名單，免得市值排名只排一個市場"""
+        with self.assertRaises(SystemExit) as e:
+            SC.screen(SC.S.Store(self.root), DAYS[-31], min_lots=0, start=DAYS[-35])
+        self.assertIn("bwibbu_all", str(e.exception))
+        p = self.root / "tpex_bwibbu_all" / DAYS[-1][:4] / f"{DAYS[-1]}.csv"
+        p.rename(p.with_suffix(".bak"))
+        try:
+            with self.assertRaises(SystemExit) as e:
+                SC.screen(SC.S.Store(self.root), min_lots=0, start=START)
+            self.assertIn("tpex_bwibbu_all", str(e.exception))
+            self.assertNotIn("、", str(e.exception).split("還沒有")[1].split("（")[0])
+        finally:
+            p.with_suffix(".bak").rename(p)
+
+    def test_write_skips_unchanged(self):
+        out = self.root / "w"
+        self.assertTrue(SC.write(self.res, out)[1])
+        self.assertFalse(SC.write({**self.res, "generated_at": "later"}, out)[1])   # 只差產生時間
+        self.assertTrue(SC.write({**self.res, "next_day": "x"}, out)[1])
+
     def test_main_writes_file(self):
         out = self.root / "site"
         self.assertEqual(SC.main(["--data", str(self.root), "--out", str(out), "--date", DAYS[-1], "--start", START]), 0)
@@ -157,6 +186,32 @@ class Screen(unittest.TestCase):
     def test_unknown_day(self):
         with self.assertRaises(SystemExit):
             SC.screen(SC.S.Store(self.root), "2025-08-30")
+
+
+class Exits(unittest.TestCase):
+    """持有上限出場的原因、停牌賣不掉"""
+
+    def test_hold_limit_and_suspension(self):
+        old = SC.STRATEGIES
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            held = jump_at(N - 12)
+            held["close"][-3:] = [None] * 3   # 最後 3 天停牌：持有滿 10 天時賣不掉
+            make_data(root, DAYS, {"2330": jump_at(N - 11), "2317": held})
+            add_fundamentals(root, DAYS[-30:], {"2330": 5000, "2317": 3000})
+            try:
+                SC.STRATEGIES = ({**old[1], "id": "h", "exit": "持有 10 天"},)
+                res = SC.screen(SC.S.Store(root), min_lots=0, start=START)
+            finally:
+                SC.STRATEGIES = old
+        s = res["strategies"][0]
+        self.assertEqual([(x["code"], x["days"], x["reason"]) for x in s["sells"]], [("2330", 9, "持有滿 10 天")])
+        self.assertEqual(s["trades"][0]["reason"], "持有滿 10 天")
+        h = s["holdings"]
+        self.assertEqual([(x["code"], x["unsold"], x["idle"], x["days_left"], x["pct"]) for x in h],
+                         [("2317", True, 3, 0, None)])
+        self.assertIn("該賣但跌停／停牌賣不掉", res["summary_md"])
+        self.assertIn("2317 N2317（停牌 3 天）", res["summary_md"])
 
 
 if __name__ == "__main__":

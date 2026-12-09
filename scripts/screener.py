@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = ROOT / "site" / "data" / "screener"
 START = "2026-12-09"   # 模擬持股從這天收盤開始（空手）；改了這個，之前保存的名單就跟新的模擬接不起來
 SLOTS = 10
+TRADES = 30            # 輸出最近幾筆已出場的交易
 BACKTEST = "2016-04～2026-12 回測（最多 10 檔、手續費＋證交稅＋滑價；訓練期 2016～2022、驗證期 2023～2026）"
 
 # rule 是 reliability.STRATEGIES 的名稱，排序依據取自 portfolio.MOMENTUM；exit 是 portfolio.EXITS 的名稱。
@@ -119,7 +120,10 @@ def r2(v):
     return None if v is None else round(v, 2)
 
 
-def screen(store, day=None, min_lots=R.MIN_LOTS, start=START):
+VALUATION = ("bwibbu_all", "tpex_bwibbu_all")   # 市值排名要用的淨值比（上市、上櫃都要有，不然排名會偏）
+
+
+def screen(store, day=None, min_lots=R.MIN_LOTS, start=START, workers=2):
     """-> 網頁、排程任務用的 dict（欄位見 README「策略選股」）"""
     cal = S.calendar(store)
     if not cal:
@@ -128,14 +132,34 @@ def screen(store, day=None, min_lots=R.MIN_LOTS, start=START):
     if i < 0 or (day and cal[i] != day):
         raise SystemExit(f"{day} 不是有資料的交易日")
     t = cal[i]
+    missing = [ds for ds in VALUATION if not store.path(ds, t).exists()]
+    if missing:   # 少了其中一個市場，市值排名就只排另一個市場，名單會錯；寧可不產生
+        raise SystemExit(f"{t} 還沒有 {'、'.join(missing)}（算市值排名要用），先不產生名單")
     s0 = min(i, bisect.bisect_left(cal, start))
     days = cal[s0:i + 1]
-    series = {}
-    rows, prices = P.candidates(store, cal[:i + 1], s0, i, i, min_lots,
-                                on_series=lambda code, s: series.__setitem__(code, s))
-    cands = {}
-    for d, *c in rows:
-        cands.setdefault(d, []).append(tuple(c))
+    # 一年一段產生候選股票（記憶體不會隨模擬期間一直變大，好幾年可以同時跑）
+    cands, prices = P.load_candidates(store.root, cal, s0, i, min_lots, workers, log=False)
+
+    sims = []
+    for x in STRATEGIES:
+        key, desc = RANK[x["rule"]]
+        ex = P.EXITS[x["exit"]]
+        plan = {"name": x["rule"], "entry": "open", "slots": SLOTS, "filter": x["filter"], "screen_bit": 0,
+                "size": x["size"], "no_disp": False, "rebalance": False, **ex}
+        rk = P.ranked(cands, x["rule"], key, desc)
+        sims.append((x, key, ex, rk, P.simulate(days, rk, prices, plan)))
+
+    # 原始價格（名稱、收盤、買進價、量比）只載入要列出的股票，從最早的買進日（或 40 天前，量比要用）開始
+    codes, first = set(), cal[max(0, i - 40)]
+    for _, _, _, rk, sim in sims:
+        codes.update(c[0] for c in rk.get(t, ()))
+        codes.update(sim["positions"])
+        for code, entry, *_ in sim["trades"][-TRADES:]:
+            codes.add(code)
+            first = min(first, entry)
+        first = min([first] + [p.entry for p in sim["positions"].values()])
+    lo = bisect.bisect_left(cal, first)
+    series = S.load_series(store, cal[lo:i + 1], codes, t) if codes else {}
 
     nxt = next_trading_day(store, t)
     disp = P.disposition_periods(store, cal[max(0, i - 40):i + 1])
@@ -157,13 +181,7 @@ def screen(store, day=None, min_lots=R.MIN_LOTS, start=START):
                 "vol_ratio": vol_ratio(s, s.at[t])}
 
     out = []
-    for x in STRATEGIES:
-        key, desc = RANK[x["rule"]]
-        ex = P.EXITS[x["exit"]]
-        plan = {"name": x["rule"], "entry": "open", "slots": SLOTS, "filter": x["filter"], "screen_bit": 0,
-                "size": x["size"], "no_disp": False, "rebalance": False, **ex}
-        rk = P.ranked(cands, x["rule"], key, desc)
-        sim = P.simulate(days, rk, prices, plan)
+    for x, key, ex, rk, sim in sims:
         pos, eq = sim["positions"], sim["equity"][-1]
 
         def ok(c, x=x):
@@ -183,12 +201,10 @@ def screen(store, day=None, min_lots=R.MIN_LOTS, start=START):
             cash -= amt
             buys.append(cand_row(c))
 
-        sells = []
-        for code, entry, sold, ret, held in sim["trades"]:
-            if sold == t:
-                why = f"持有滿 {ex['hold']} 天" if held >= ex["hold"] else f"從最高收盤回落 {ex['trail']}%"
-                sells.append({**base(code), "entry": entry, "entry_price": price_on(series[code], entry),
-                              "ret": round(ret, 2), "days": held - 1, "reason": why})
+        why = lambda w: P.EXIT_REASON[w].format(**ex)   # noqa: E731
+        sells = [{**base(code), "entry": entry, "entry_price": price_on(series[code], entry), "ret": round(ret, 2),
+                  "days": held - 1, "reason": why(w)}
+                 for code, entry, sold, ret, held, w in sim["trades"] if sold == t]
         holdings = []
         for code, p in pos.items():
             s = series[code]
@@ -196,20 +212,20 @@ def screen(store, day=None, min_lots=R.MIN_LOTS, start=START):
             j = len(days) - 1 - p.si
             row = {**base(code), "entry": p.entry, "entry_price": price_on(s, p.entry),
                    "ret": round((p.level / p.px - 1) * 100, 2), "days": j - p.ej, "days_left": max(0, ex["hold"] - j),
-                   "unsold": code in sim["unsold"]}
+                   "unsold": code in sim["unsold"], "idle": p.idle}
             if ex["trail"]:   # 移動停利線換算成今天的原始價格
                 row["trail_price"] = round(s.c[k] * p.peak * (1 - ex["trail"] / 100) / p.level, 2)
             holdings.append(row)
         holdings.sort(key=lambda r: (r["entry"], r["code"]))
-        signals = [cand_row(c) for c in rk.get(t, ()) if P.in_size(c, x["size"]) and c[0] in series]
+        signals = [cand_row(c) for c in rk.get(t, ()) if P.in_size(c, x["size"])]
         trades = [{"code": c, "name": series[c].name[last_k(series[c], t)], "entry": e, "exit": d,
                    "entry_price": price_on(series[c], e), "exit_price": price_on(series[c], d, "c"), "ret": round(r, 2),
-                   "days": n - 1} for c, e, d, r, n in sim["trades"]]
+                   "days": n - 1, "reason": why(w)} for c, e, d, r, n, w in sim["trades"][-TRADES:]]
         out.append({"id": x["id"], "title": x["title"], "rule": x["rule"], "desc": x["desc"], "size": x["size"],
                     "filter": x["filter"], "exit": x["exit"], "exit_text": exit_text(ex), "rank": RANK_TEXT[key],
                     "backtest": x["backtest"], "slots": SLOTS, "equity": round((eq - 1) * 100, 2),
-                    "buys": buys, "sells": sells, "holdings": holdings, "signals": signals, "trades": trades[-30:],
-                    "closed": len(trades)})
+                    "buys": buys, "sells": sells, "holdings": holdings, "signals": signals, "trades": trades,
+                    "closed": len(sim["trades"])})
     res = {"date": t, "generated_at": dt.datetime.now(S.TZ).isoformat(timespec="seconds"), "next_day": nxt,
            "start": days[0], "market": market_regime(store, cal, i), "min_lots": min_lots,
            "backtest_note": BACKTEST, "benchmark": BENCH_NOTE, "strategies": out}
@@ -239,9 +255,11 @@ def to_markdown(res):
         lines.append("- 賣出：" + ("、".join(f"{x['code']} {x['name']}（{x['entry'][5:]} 買進價 {px(x['entry_price'])}、"
                                           f"今天收盤 {px(x['close'])}，{x['reason']}，{pc(x['ret'])}）"
                                           for x in s["sells"]) or "無"))
-        unsold = [x for x in s["holdings"] if x["unsold"]]
+        unsold = [x for x in s["holdings"] if x["unsold"] or x["idle"]]
         if unsold:
-            lines.append("- 該賣但跌停／停牌賣不掉，明天再賣：" + "、".join(f"{x['code']} {x['name']}" for x in unsold))
+            lines.append("- 該賣但跌停／停牌賣不掉，明天再賣（停牌滿 20 天以最後收盤價出場）：" +
+                         "、".join(f"{x['code']} {x['name']}" + (f"（停牌 {x['idle']} 天）" if x["idle"] else "")
+                                  for x in unsold))
         lines.append(f"- 持有 {len(s['holdings'])}/{s['slots']} 檔" +
                      ("：" + "、".join(f"{x['code']} {x['name']}（買進價 {px(x['entry_price'])}，{pc(x['ret'])}）"
                                      for x in s["holdings"])
@@ -252,25 +270,36 @@ def to_markdown(res):
 
 
 def write(res, out_dir=OUT_DIR):
+    """寫入 <年>/<日期>.json；內容跟已經有的一樣（只差產生時間）就不寫，晚上再跑一次不會多一個 commit -> (路徑, 有沒有寫)"""
     p = Path(out_dir) / res["date"][:4] / f"{res['date']}.json"
+    text = json.dumps(res, ensure_ascii=False, separators=(",", ":"))
+    if p.exists():
+        try:
+            old = json.loads(p.read_text(encoding="utf-8"))
+        except ValueError:
+            old = None
+        if old is not None and {**old, "generated_at": None} == {**json.loads(text), "generated_at": None}:
+            return p, False
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(res, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    return p
+    p.write_text(text, encoding="utf-8")
+    return p, True
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="策略選股：照回測規則模擬持有，列出每天要進場、出場的股票")
     ap.add_argument("--date", help="哪一天（預設最新交易日）")
     ap.add_argument("--start", default=START, help=f"模擬持股從哪天收盤開始（預設 {START}）")
+    ap.add_argument("--workers", type=int, default=2, help="同時跑幾個程序（一年一段，預設 2）")
     ap.add_argument("--min-lots", type=int, default=R.MIN_LOTS, help=argparse.SUPPRESS)   # 測試用
     ap.add_argument("--data", default=str(S.build_db.DATA_DIR), help="資料夾（預設 data/）")
     ap.add_argument("--out", default=str(OUT_DIR), help="輸出資料夾（預設 site/data/screener/）")
     args = ap.parse_args(argv)
     t0 = time.perf_counter()
-    res = screen(S.Store(Path(args.data)), args.date, args.min_lots, args.start)
-    p = write(res, args.out)
+    res = screen(S.Store(Path(args.data)), args.date, args.min_lots, args.start, args.workers)
+    p, wrote = write(res, args.out)
     print(f"{res['date']} " + "、".join(f"{x['title']} 買 {len(x['buys'])} 賣 {len(x['sells'])} 持有 {len(x['holdings'])}"
-                                        for x in res["strategies"]) + f" -> {p} {time.perf_counter() - t0:.0f}s")
+                                        for x in res["strategies"]) +
+          f" -> {p}{'' if wrote else '（內容沒變，不重寫）'} {time.perf_counter() - t0:.0f}s")
     return 0
 
 

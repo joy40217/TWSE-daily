@@ -180,8 +180,8 @@ h3.gap { margin-top: 16px; }
 
 .tabs { display: flex; gap: 4px; flex-wrap: wrap; }
 
-/* 排行先只顯示前 10 檔，按「顯示全部」展開 */
-.panel:not(.expanded) tr.extra { display: none; }
+/* 排行先只顯示前 10 檔，按「顯示全部」展開那一個表格 */
+.table-scroll:not(.expanded) tr.extra { display: none; }
 button.more {
   font: inherit; font-size: 13px; color: var(--accent); background: none; border: 0; padding: 6px 0 0; cursor: pointer;
 }
