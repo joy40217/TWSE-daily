@@ -219,6 +219,16 @@ class Simulate(unittest.TestCase):
         self.assertAlmostEqual(eq[20], 1.01 ** 20, places=4)
         self.assertAlmostEqual(eq[-1], eq[20], places=4)
 
+    def test_long_hold(self):
+        """持有上限可以超過 60 天：一路上漲的股票抱滿 250 天，跌破季線（最多 120 天）在第 120 天賣"""
+        days = bizdays("2024-01-02", 300)
+        px = {"1101": prices([100.0 * 1.001 ** k for k in range(300)], n=300)}
+        cs = {days[0]: [cand("1101")]}
+        for name, held in (("持有 250 天", 250), ("跌破季線（最多 120 天）", 120)):
+            t = P.simulate(days, cs, px, plan(slots=1, **P.EXITS[name]))["trades"][0]
+            self.assertEqual(t[4], held)
+            self.assertAlmostEqual(t[3], (1.001 ** held * ROUND_TRIP - 1) * 100, places=1)
+
     def test_data_end_keeps_position(self):
         px = {"1101": prices([100.0, 110.0, 120.0], n=3)}
         sim = P.simulate(DAYS[:3], {DAYS[0]: [cand("1101")]}, px, plan(hold=10, slots=1))
