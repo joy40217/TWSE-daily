@@ -13,7 +13,7 @@ import math
 
 MAS = (5, 10, 20, 60)
 
-# 出場旗標（跟 reliability.price_path 的漲跌停旗標共用一個整數，從 32 開始）
+# 出場旗標（跟 reliability.price_rows 的漲跌停旗標共用一個整數，從 32 開始）
 BELOW_MA5, BELOW_MA10, BELOW_MA60 = 32, 64, 128
 DEATH_5_20, BLACK2, BLACK3, KD_DEATH, MACD_DOWN = 256, 512, 1024, 2048, 4096
 

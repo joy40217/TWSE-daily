@@ -24,6 +24,11 @@
   回落 X%（移動停利）、漲到買進價 + X%（停利）、技術指標（跌破均線、死亡交叉、連續黑 K、KD 死亡交叉、MACD 柱翻負）；
   跌停收盤或停牌賣不掉，隔天再賣
 - 大盤濾網：所屬大盤收盤在 60 日均線之下時不開新倉（已有的照規則出場）
+- 基本面篩選（fundamentals.py）：只買通過篩選的股票。「品質」＝近四季 ROE ≥ 10%、營業利益率 > 0、負債比 < 60%；
+  「品質＋成長」再加最近 3 個月營收年增率平均 > 0；「品質＋價值」再加本益比 0～20。季報從法定期限隔天起才用。
+  有篩選的只配幾個較好的出場條件（SCREEN_EXITS），跟沒篩選的同一組合逐一比較
+- 每月換股：每月第一個交易日收盤，依篩選挑 ROE 最高的 N 檔（沒篩選就是全部夠流動的股票），不在名單裡的賣掉、
+  新進名單的買進（已持有的不動、不重新平衡權重）；沒有其他出場條件
 - 用還原權息價（配息算在報酬裡）；漲跌停用漲跌幅判斷（10%，2015-06-01 以前 7%）
 - 沒考慮：處置股的分盤交易與預收款、全額交割股、成交量占比（大資金買不到那麼多）、融資或放空
 
@@ -46,6 +51,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import reliability as R  # noqa: E402
 import signals as S  # noqa: E402
+import fundamentals as F  # noqa: E402
 import technical as T  # noqa: E402
 
 SLIP = 0.1
@@ -87,26 +93,49 @@ REVERSAL = (
 )
 GROUPS = (("順勢", MOMENTUM, MOMENTUM_EXITS), ("逆勢（跌深反彈）", REVERSAL, REVERSAL_EXITS))
 SLOTS = (10,)
-RANK_KEY = {"yoy": 3, "ret20": 4}   # 候選股票 tuple 裡的位置
-RANK_WORD = {("yoy", True): "營收年增率高的優先", ("ret20", True): "20 日漲幅大的優先", ("ret20", False): "20 日跌幅大的優先"}
+REBAL = "每月換股"
+SCREEN_LIST = (("全部", 0),) + tuple(F.SCREENS.items())
+SCREEN_EXITS = {"順勢": ("持有 60 天", "跌破季線", "停損 10%"), "逆勢（跌深反彈）": ("持有 20 天",)}
+# 候選股票：(代號, 盤勢, 符合的條件, 營收年增率, 20 日漲幅, 通過的篩選位元, ROE)
+RANK_KEY = {"yoy": 3, "ret20": 4, "roe": 6}
+RANK_WORD = {("yoy", True): "營收年增率高的優先", ("ret20", True): "20 日漲幅大的優先", ("ret20", False): "20 日跌幅大的優先",
+             ("roe", True): "ROE 高的優先"}
+NO_EXIT = _exit(10 ** 9)
 
 
 # ---------------------------------------------------------------- 候選股票
 
 def run_year(job):
-    """子程序：一年裡符合任一進場條件的 (日期, 代號, 盤勢, 符合的條件, 營收年增率, 20 日漲幅, 價格路徑)；
-    路徑只留收盤、前兩天的開盤、旗標（16 位元），省記憶體"""
+    """子程序：一年的
+    - 候選股票：符合任一進場條件（或是月初，給每月換股用）、成交量夠的 (日期, 代號, 盤勢, 符合的條件, 營收年增率, 20 日漲幅,
+      通過的篩選位元, ROE)
+    - 每檔每天的價格：{代號: (收盤倍數, 開盤 ÷ 收盤, 旗標)}（reliability.price_rows，只含這一年的交易日）"""
     root, cal, i0, i1, end_i, min_lots = job
     t0 = time.perf_counter()
+    store = S.Store(Path(root))
     names = frozenset(e[0] for _, entries, _ in GROUPS for e in entries)
+    fund = F.load(store, int(cal[i0][:4]), int(cal[i1][:4]))
+    prices, revs, vals = {}, [None], {}
+
+    def grab(code, s, days, lo, hi, rev):
+        prices[code] = R.price_rows(s, days, lo, hi)
+        revs[0] = rev
+
+    month_start = {cal[i] for i in range(i0, i1 + 1) if F.is_month_start(cal[i], cal[i - 1] if i else None)}
     out = []
-    for t, code, reg, _, _, _, st in R.chunk_events(S.Store(Path(root)), cal, i0, i1, end_i, min_lots=min_lots,
-                                                    paths=names):
-        if st is not None and "path" in st:
-            c, o, f = st["path"]
-            out.append((t, code, reg, tuple(n for n in st["names"] if n in names), st["feat"]["yoy"],
-                        st["feat"]["ret20"], (c, array("f", o[:2]), array("H", f))))
-    return cal[i0][:4], out, time.perf_counter() - t0
+    for t, code, reg, _, _, _, st in R.chunk_events(store, cal, i0, i1, end_i, min_lots=min_lots, feat=True,
+                                                    on_series=grab):
+        if st is None:
+            continue
+        hit = tuple(n for n in st["names"] if n in names) + ((REBAL,) if t in month_start else ())
+        if not hit:
+            continue
+        if t not in vals:
+            vals[t] = F.valuation(store, t)
+        m = F.latest(fund, code, t)
+        bits = F.screen_bits(m, F.yoy_avg3(revs[0], code, t), vals[t].get(code, (None,))[0])
+        out.append((t, code, reg, hit, st["feat"]["yoy"], st["feat"]["ret20"], bits, m["roe"] if m else None))
+    return cal[i0], out, prices, time.perf_counter() - t0
 
 
 def ranked(cands, name, key, desc):
@@ -139,22 +168,20 @@ def benchmark(store, days):
 # ---------------------------------------------------------------- 模擬
 
 class Position:
-    __slots__ = ("code", "si", "ej", "closes", "flags", "units", "cost", "entry", "px", "peak")
+    __slots__ = ("code", "si", "ej", "units", "cost", "entry", "px", "level", "last", "peak")
 
-    def __init__(self, code, si, ej, path, units, cost, entry, px):
-        self.code, self.si, self.ej = code, si, ej   # si：訊號那天在 days 的位置；ej：買進那天是路徑第幾天
-        self.closes, self.flags = path[0], path[2]
-        self.units, self.cost, self.entry, self.px = units, cost, entry, px   # px：買進價（還原、未含滑價）
-        self.peak = px                                # 持有期間最高收盤（移動停利用）
-
-    def price(self, i):
-        j = min(i - self.si, len(self.closes) - 1)
-        return self.closes[j]
+    def __init__(self, code, si, ej, units, cost, entry, px, level, last):
+        self.code, self.si, self.ej = code, si, ej   # si：訊號那天在 days 的位置；ej：買進那天是第幾天（0 或 1）
+        self.units, self.cost, self.entry = units, cost, entry
+        self.px, self.level, self.last = px, level, last   # 買進價、最新收盤價（以訊號當天收盤為 1）、更新到哪一天
+        self.peak = max(px, level)                          # 持有期間最高收盤（移動停利用）
 
 
-def simulate(days, cands, plan, cost=(R.FEE, R.TAX), slip=SLIP, path_len=max(R.SHZ) + 1):
-    """days：交易日；cands：{日期: [(代號, 盤勢, 符合的條件, 營收年增率, 20 日漲幅, 路徑), ...]}，已依優先順序排好（ranked）；
-    plan：{'name', 'entry': 'close'／'open', 'slots', 'filter', 'hold', 'stop', 'trail', 'take'（% 或 None）, 'mask'}
+def simulate(days, cands, prices, plan, cost=(R.FEE, R.TAX), slip=SLIP):
+    """days：交易日；cands：{日期: [候選股票, ...]}，已依優先順序排好（ranked）；
+    prices：{代號: (收盤倍數, 開盤 ÷ 收盤, 旗標)}，每個都跟 days 一樣長；
+    plan：{'name', 'entry': 'close'／'open', 'slots', 'filter', 'screen_bit', 'rebalance',
+           'hold', 'stop', 'trail', 'take'（% 或 None）, 'mask'}
     -> {'equity': 每天收盤的總資產（起始 1）, 'exposure': 每天持股市值比例, 'trades': [(代號, 買進日, 賣出日, 報酬 %, 天數)]}"""
     fee, tax, sl = cost[0] / 100, cost[1] / 100, slip / 100
     entry_j = 0 if plan["entry"] == "close" else 1
@@ -162,62 +189,85 @@ def simulate(days, cands, plan, cost=(R.FEE, R.TAX), slip=SLIP, path_len=max(R.S
     hold, stop, trail, take = (plan.get(k) for k in ("hold", "stop", "trail", "take"))
     mask = plan.get("mask") or 0
     name, flt, slots = plan["name"], plan["filter"], plan["slots"]
+    bit, rebal = plan.get("screen_bit") or 0, plan.get("rebalance", False)
     cash, pos, equity, exposure, trades = 1.0, {}, [], [], []
     pending, prev_eq = [], 1.0
 
-    def buy(lst, si, ref):
+    def ok_cand(c):
+        return name in c[2] and (not flt or c[1] == "up") and (not bit or c[5] & bit) and c[0] in prices
+
+    def buy(lst, si, ref, i):
+        """lst 依序買進到滿 slots 檔；si：訊號那天、i：買進那天"""
         nonlocal cash
         target = ref / slots
         for c in lst:
             if len(pos) >= slots:
                 break
-            code, reg, names, path = c[0], c[1], c[2], c[-1]
-            if name not in names or (flt and reg != "up"):
+            code = c[0]
+            if code in pos or not ok_cand(c):
                 continue
-            if code in pos or len(path[0]) <= entry_j or path[2][entry_j] & blocked:
+            ratio, ofrac, flags = prices[code]
+            if flags[i] & blocked:
                 continue
+            if entry_j == 0:
+                px = level = 1.0
+            else:
+                if ofrac[i] <= 0:
+                    continue
+                px, level = ratio[i] * ofrac[i], ratio[i]
             amt = min(target, cash)
             if amt < target / 2:
                 break
-            px = path[0][entry_j] if entry_j == 0 else path[1][entry_j]
-            if px <= 0:
-                continue
             units = amt / (px * (1 + sl) * (1 + fee))
             cash -= amt
-            pos[code] = Position(code, si, entry_j, path, units, amt, days[si + entry_j], px)
+            pos[code] = Position(code, si, entry_j, units, amt, days[i], px, level, i)
+
+    def sell(code, p, i, d):
+        nonlocal cash
+        got = p.units * p.level * (1 - sl) * (1 - fee - tax)
+        cash += got
+        trades.append((code, p.entry, d, round((got / p.cost - 1) * 100, 3), i - p.si))
+        del pos[code]
 
     for i, d in enumerate(days):
         if pending:   # 隔天開盤買：用前一天收盤挑好的名單、前一天收盤的總資產分配
-            buy(pending, i - 1, prev_eq)
+            buy(pending, i - 1, prev_eq, i)
             pending = []
-        for code, p in list(pos.items()):   # 收盤：出場
-            j = i - p.si
-            if j >= len(p.closes):
-                if len(p.closes) < path_len:   # 資料到底了：留著，用最後價格計值
-                    continue
-                c, ok, want = p.closes[-1], True, True   # 跌停連續賣不掉超過路徑長度（很少見）：用最後價格出場
+        today = cands.get(d, ())
+        target = None
+        if rebal and today:   # 每月換股：名單＝依序能買的前 slots 檔（已持有的直接算進去）
+            target = []
+            for c in today:
+                if len(target) >= slots:
+                    break
+                if ok_cand(c) and (c[0] in pos or entry_j or not prices[c[0]][2][i] & R.LIMIT_UP):
+                    target.append(c[0])
+            target = set(target)
+        for code, p in list(pos.items()):   # 收盤：更新價格、出場
+            ratio, _, flags = prices[code]
+            if p.last < i:
+                p.level *= ratio[i]
+                p.last = i
+            f, j, c = flags[i], i - p.si, p.level
+            if rebal:
+                want = target is not None and code not in target
             else:
-                c, f = p.closes[j], p.flags[j]
-                ok = not f & (R.NOT_TRADED | R.LIMIT_DOWN)
                 want = (j >= hold   # 兩種進場都剛好是第 j 天（隔天開盤買的買進當天是 j＝1）
                         or (stop is not None and c <= p.px * (1 - stop / 100))
                         or (trail is not None and c <= p.peak * (1 - trail / 100))
                         or (take is not None and c >= p.px * (1 + take / 100))
                         or (j > p.ej and bool(f & mask)))
-                if not f & R.NOT_TRADED:
-                    p.peak = max(p.peak, c)
-            if want and ok:
-                got = p.units * c * (1 - sl) * (1 - fee - tax)
-                cash += got
-                trades.append((code, p.entry, d, round((got / p.cost - 1) * 100, 3), j))
-                del pos[code]
-        value = sum(p.units * p.price(i) for p in pos.values())
-        today = cands.get(d, ())
+            if not f & R.NOT_TRADED:
+                p.peak = max(p.peak, c)
+            if want and not f & (R.NOT_TRADED | R.LIMIT_DOWN):   # 跌停收盤或停牌賣不掉，隔天再賣
+                sell(code, p, i, d)
+        value = sum(p.units * p.level for p in pos.values())
+        lst = today if not rebal else [c for c in today if target and c[0] in target]
         if plan["entry"] == "close":
-            buy(today, i, cash + value)
-            value = sum(p.units * p.price(i) for p in pos.values())
+            buy(lst, i, cash + value, i)
+            value = sum(p.units * p.level for p in pos.values())
         else:
-            pending = today
+            pending = lst
         prev_eq = cash + value
         equity.append(prev_eq)
         exposure.append(value / prev_eq if prev_eq else 0.0)
@@ -296,20 +346,32 @@ def spearman(xs, ys):
 
 
 def plans(slots=SLOTS):
-    """全部要試的變化：每組（順勢／逆勢）的進場條件 × 出場條件 × 進場時間（法人類只能隔天開盤）× 檔數 × 大盤濾網"""
+    """全部要試的變化：
+    - 每組（順勢／逆勢）的進場條件 × 篩選（全部配全部的出場條件；有篩選的只配 SCREEN_EXITS）× 進場時間（法人類只能隔天開盤）
+      × 檔數 × 大盤濾網
+    - 每月換股 × 篩選 × 進場時間 × 檔數 × 大盤濾網"""
     out = []
     for group, entries, exits in GROUPS:
         for name, rank, desc in entries:
-            for entry in (("close", "open") if R.PRICE_ONLY[name] else ("open",)):
-                for n in slots:
-                    for label in exits:
-                        for flt in (False, True):
-                            out.append({"group": group, "name": name, "entry": entry, "slots": n, "exit": label,
-                                        "filter": flt, "rank": rank, "desc": desc, **EXITS[label]})
+            for screen, bit in SCREEN_LIST:
+                for entry in (("close", "open") if R.PRICE_ONLY[name] else ("open",)):
+                    for n in slots:
+                        for label in (exits if not bit else SCREEN_EXITS[group]):
+                            for flt in (False, True):
+                                out.append({"group": group, "name": name, "screen": screen, "screen_bit": bit,
+                                            "entry": entry, "slots": n, "exit": label, "filter": flt,
+                                            "rank": rank, "desc": desc, "rebalance": False, **EXITS[label]})
+    for screen, bit in SCREEN_LIST:
+        for entry in ("close", "open"):
+            for n in slots:
+                for flt in (False, True):
+                    out.append({"group": REBAL, "name": REBAL, "screen": screen, "screen_bit": bit, "entry": entry,
+                                "slots": n, "exit": "每月重新挑選", "filter": flt, "rank": "roe", "desc": True,
+                                "rebalance": True, **NO_EXIT})
     return out
 
 
-def evaluate(days, cands, split, cost, slip, slots=SLOTS):
+def evaluate(days, cands, prices, split, cost, slip, slots=SLOTS):
     """跑全部變化 -> 結果列表（每個變化的全期、訓練期、驗證期績效、逐年、交易統計）"""
     train = {d[:4] for d in days if d[:4] < split}
     test = {d[:4] for d in days if d[:4] >= split}
@@ -319,9 +381,9 @@ def evaluate(days, cands, split, cost, slip, slots=SLOTS):
         if key not in index:
             index = {key: ranked(cands, *key)}   # 同一個進場條件的變化是連續的，只留一份
             print(f"  {plan['name']}", file=sys.stderr, flush=True)
-        sim = simulate(days, index[key], plan, cost, slip)
+        sim = simulate(days, index[key], prices, plan, cost, slip)
         eq = sim["equity"]
-        rows.append({**{k: plan[k] for k in ("group", "name", "entry", "slots", "exit", "filter")},
+        rows.append({**{k: plan[k] for k in ("group", "name", "screen", "entry", "slots", "exit", "filter")},
                      "all": metrics(days, eq), "train": metrics(days, eq, train) if train else None,
                      "test": metrics(days, eq, test) if test else None,
                      "yearly": yearly(days, eq), "trades": trade_stats(sim["trades"]),
@@ -329,16 +391,48 @@ def evaluate(days, cands, split, cost, slip, slots=SLOTS):
     return rows
 
 
+def screen_effect(rows):
+    """有篩選 vs 沒篩選（同一個進場條件、出場條件、進場時間、檔數、大盤濾網）逐一比較：
+    {篩選: {組: {n, 夏普變化中位數（全期／訓練期／驗證期）, 驗證期夏普變好的比例, 最大回撤變化中位數, 驗證期年化變化中位數}}}"""
+    def key(r):
+        return r["name"], r["entry"], r["slots"], r["exit"], r["filter"]
+
+    base = {key(r): r for r in rows if r["screen"] == "全部"}
+    out = {}
+    for screen, bit in SCREEN_LIST:
+        if not bit:
+            continue
+        for group in dict.fromkeys(r["group"] for r in rows):
+            pairs = [(r, base[key(r)]) for r in rows if r["screen"] == screen and r["group"] == group and key(r) in base]
+
+            def med(f):
+                v = [x for x in (f(a, b) for a, b in pairs) if x is not None]
+                return round(statistics.median(v), 2) if v else None
+
+            def diff(part, k):
+                return lambda a, b: None if None in ((a[part] or {}).get(k), (b[part] or {}).get(k)) \
+                    else a[part][k] - b[part][k]
+
+            better = [diff("test", "sharpe")(a, b) for a, b in pairs]
+            better = [x for x in better if x is not None]
+            out.setdefault(screen, {})[group] = {
+                "n": len(pairs), "sharpe_all": med(diff("all", "sharpe")), "sharpe_train": med(diff("train", "sharpe")),
+                "sharpe_test": med(diff("test", "sharpe")),
+                "test_better": round(sum(1 for x in better if x > 0) / len(better) * 100, 1) if better else None,
+                "mdd": med(diff("all", "mdd")), "cagr_test": med(diff("test", "cagr"))}
+    return out
+
+
 def _sharpes(rs):
     return [r["train"]["sharpe"] for r in rs], [r["test"]["sharpe"] for r in rs]
 
 
 def summarize(rows):
-    """每個進場條件：變化數、依訓練期夏普值排第一的變化在驗證期排第幾、驗證期中位數、訓練期與驗證期名次相關；
-    overall：全部變化的名次相關"""
+    """每個進場條件（沒篩選的變化）：變化數、依訓練期夏普值排第一的變化在驗證期排第幾、驗證期中位數、訓練期與驗證期名次相關；
+    overall：全部變化的名次相關；screens：基本面篩選的效果（screen_effect）"""
     out = {}
-    for name in dict.fromkeys(r["name"] for r in rows):
-        rs = [r for r in rows if r["name"] == name and r["train"] and r["test"]]
+    for name in dict.fromkeys(r["name"] for r in rows if r["name"] != REBAL):
+        rs = [r for r in rows if r["name"] == name and r["screen"] == "全部" and r["train"] and r["test"]]
         if not rs:
             continue
         tr, te = _sharpes(rs)
@@ -355,11 +449,13 @@ def summarize(rows):
                      "rank_corr": spearman(tr, te)}
     rs = [r for r in rows if r["train"] and r["test"]]
     tr, te = _sharpes(rs)
-    return {"by_entry": out, "overall": {"variants": len(rows), "rank_corr": spearman(tr, te)}}
+    return {"by_entry": out, "overall": {"variants": len(rows), "rank_corr": spearman(tr, te)},
+            "screens": screen_effect(rows)}
 
 
 def best_label(r):
-    return (f"{'當天收盤買' if r['entry'] == 'close' else '隔天開盤買'}、最多 {r['slots']} 檔、{r['exit']}"
+    return (f"{'' if r.get('screen', '全部') == '全部' else r['screen'] + '篩選、'}"
+            f"{'當天收盤買' if r['entry'] == 'close' else '隔天開盤買'}、最多 {r['slots']} 檔、{r['exit']}"
             f"{'、大盤濾網' if r['filter'] else ''}")
 
 
@@ -391,6 +487,46 @@ def to_markdown(res, top=20):
                   f"訓練期年化 {pc((b['train'] or {}).get('cagr'))}（夏普 {num2(bs)}）、"
                   f"驗證期年化 {pc((b['test'] or {}).get('cagr'))}（夏普 {num2(bt)}）。", ""]
 
+    lines += ["## 基本面篩選的效果（有篩選 − 沒篩選，同一組合逐一比較的中位數）", "",
+              "條件：" + "；".join(f"**{k}**＝{v}" for k, v in F.SCREEN_RULE.items()) + "。"
+              "有篩選的只配 " + "、".join(f"{g}：{'／'.join(e)}" for g, e in SCREEN_EXITS.items()) + "。", "",
+              "| 篩選 | 組 | 比較組數 | 全期夏普 | 訓練期夏普 | 驗證期夏普 | 驗證期夏普變好的比例 | 最大回撤 | 驗證期年化 |",
+              "|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for screen, groups in sm["screens"].items():
+        for group, e in groups.items():
+            if e["n"]:
+                lines.append(f"| {screen} | {group} | {e['n']} | {num2(e['sharpe_all'])} | {num2(e['sharpe_train'])} "
+                             f"| {num2(e['sharpe_test'])} | {pc(e['test_better'])} | {pc(e['mdd'], True)} "
+                             f"| {pc(e['cagr_test'], True)} |")
+    lines += ["", "夏普、年化是差幾個單位／百分點；最大回撤是正的代表回撤變小。", ""]
+
+    reb = [r for r in rows if r["name"] == REBAL]
+    if reb:
+        lines += [f"## 每月換股（每月第一個交易日，依篩選挑 ROE 最高的 {'／'.join(str(n) for n in res['slots'])} 檔）", "",
+                  "| 篩選 | 進場 | 大盤濾網 | 全期年化 | 最大回撤 | 夏普 | 訓練期年化 | 訓練期夏普 | 驗證期年化 | 驗證期夏普 "
+                  "| 交易數 | 平均每筆 | 平均天數 | 平均持股 |",
+                  "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+        for r in reb:
+            a, tr, te, tt = r["all"], r["train"] or {}, r["test"] or {}, r["trades"]
+            lines.append(f"| {r['screen']} | {'當天收盤' if r['entry'] == 'close' else '隔天開盤'} | {'有' if r['filter'] else '—'} "
+                         f"| {pc(a['cagr'])} | {pc(a['mdd'])} | {num2(a['sharpe'])} | {pc(tr.get('cagr'))} "
+                         f"| {num2(tr.get('sharpe'))} | {pc(te.get('cagr'))} | {num2(te.get('sharpe'))} | {tt['n']:,} "
+                         f"| {pc(tt['mean'], True)} | {tt['days'] or '—'} | {pc(r['exposure'])} |")
+        lines.append("")
+
+    lines += ["## 篩選 × 進場條件（夏普值中位數：訓練期 → 驗證期；只比有篩選時也有跑的出場條件）", "",
+              "| 組 | 進場條件 | " + " | ".join(s for s, _ in SCREEN_LIST) + " |", "|---|---|" + "---:|" * len(SCREEN_LIST)]
+    for group, entries, _ in GROUPS:
+        for name, _, _ in entries:
+            cells = []
+            for screen, _ in SCREEN_LIST:
+                rs = [r for r in rows if r["name"] == name and r["screen"] == screen and r["exit"] in SCREEN_EXITS[group]]
+                tr = [r["train"]["sharpe"] for r in rs if r["train"] and r["train"]["sharpe"] is not None]
+                te = [r["test"]["sharpe"] for r in rs if r["test"] and r["test"]["sharpe"] is not None]
+                cells.append(f"{num2(statistics.median(tr)) if tr else '—'} → {num2(statistics.median(te)) if te else '—'}")
+            lines.append(f"| {group} | {name} | " + " | ".join(cells) + " |")
+    lines.append("")
+
     lines += [f"## 訓練期夏普值前 {top} 名的變化，在驗證期的表現", "",
               "| 進場條件 | 變化 | 訓練期夏普 | 驗證期夏普 | 驗證期年化 | 全期年化 | 最大回撤 | 交易數 | 勝率 | 平均每筆 | 平均天數 |",
               "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
@@ -408,7 +544,7 @@ def to_markdown(res, top=20):
                      f"| {s['train_best_test_rank']}/{s['variants']} | {num2(s['train_best_test_sharpe'])} "
                      f"| {num2(s['test_sharpe_median'])} | {pc(s['test_cagr_median'])} | {num2(s['rank_corr'])} |")
 
-    lines += ["", "## 進場 × 出場對照表（夏普值：訓練期 → 驗證期）", "",
+    lines += ["", "## 進場 × 出場對照表（沒有基本面篩選；夏普值：訓練期 → 驗證期）", "",
               f"每格是「訓練期夏普 → 驗證期夏普」；{BENCH} 同期是 {num2(bs)} → {num2(bt)}。最多同時持有 "
               f"{'／'.join(str(n) for n in res['slots'])} 檔。"]
     for group, entries, exits in GROUPS:
@@ -416,7 +552,7 @@ def to_markdown(res, top=20):
             for flt in (False, True):
                 for n in res["slots"]:
                     cell = {(r["name"], r["exit"]): r for r in rows if r["group"] == group and r["entry"] == entry
-                            and r["filter"] == flt and r["slots"] == n}
+                            and r["filter"] == flt and r["slots"] == n and r["screen"] == "全部"}
                     if not cell:
                         continue
                     lines += ["", f"### {group}：{word}、{'有' if flt else '沒有'}大盤濾網"
@@ -439,6 +575,11 @@ def to_markdown(res, top=20):
     for name, s in sm["by_entry"].items():
         r = next(r for r in rows if r["name"] == name and best_label(r) == s["train_best"])
         lines.append(f"| {name} | " + " | ".join(pc(r["yearly"].get(y)) for y in years) + " |")
+    for screen, _ in SCREEN_LIST:
+        rs = [r for r in reb if r["screen"] == screen and r["train"]]
+        if rs:
+            r = max(rs, key=lambda r: r["train"]["sharpe"] or -99)
+            lines.append(f"| {REBAL}（{best_label(r)}） | " + " | ".join(pc(r["yearly"].get(y)) for y in years) + " |")
     lines += ["", "出場條件沒寫最多幾天的都是最多 60 天。年化、回撤、夏普都是資金曲線算的（含現金部位，現金不計利息）；"
               "勝率、平均每筆是每筆交易扣成本後。完整數字在同名的 .json。回測只是歷史資料的統計，不構成投資建議。", ""]
     return "\n".join(lines)
@@ -483,16 +624,23 @@ def main(argv=None):
         i1 = min(end_i, bisect.bisect_right(cal, f"{year}-12-31") - 1)
         jobs.append((args.data, cal[:end_i + 1], i0, i1, end_i, args.min_lots))
 
-    cands = {}
+    days = cal[start_i:end_i + 1]
+    n = len(days)
+    cands, prices = {}, {}
     with ProcessPoolExecutor(max_workers=max(1, args.workers)) as pool:
-        for year, rows, sec in pool.map(run_year, jobs):
+        for first_day, rows, pr, sec in pool.map(run_year, jobs):
             for t, *c in rows:
                 cands.setdefault(t, []).append(tuple(c))
-            print(f"  {year} {len(rows):,} 筆 {sec:.0f}s", file=sys.stderr, flush=True)
+            off = days.index(first_day)
+            for code, (r, o, f) in pr.items():
+                if code not in prices:
+                    prices[code] = (array("f", [1.0]) * n, array("f", [0.0]) * n, array("H", [R.NOT_TRADED]) * n)
+                full = prices[code]
+                full[0][off:off + len(r)], full[1][off:off + len(o)], full[2][off:off + len(f)] = r, o, f
+            print(f"  {first_day[:4]} {len(rows):,} 筆 {sec:.0f}s", file=sys.stderr, flush=True)
 
-    days = cal[start_i:end_i + 1]
     cost = (args.fee, args.tax)
-    rows = evaluate(days, cands, args.split, cost, args.slip, slots)
+    rows = evaluate(days, cands, prices, args.split, cost, args.slip, slots)
     train = {d[:4] for d in days if d[:4] < args.split}
     test = {d[:4] for d in days if d[:4] >= args.split}
     beq = benchmark(store, days)
@@ -507,6 +655,7 @@ def main(argv=None):
                    f"手續費買賣各 {args.fee}%、證交稅 {args.tax}%、滑價買賣各 {args.slip}%；還原權息；"
                    "收盤漲停（或隔天開盤漲停）買不到、跌停賣不掉；大盤濾網＝所屬大盤在 60 日均線下不開新倉。"
                    "順勢的進場條件配順勢的出場條件、逆勢（跌深反彈）配短天期的出場條件；"
+                   "基本面篩選的季報從法定公布期限隔天起才用；"
                    "沒考慮處置股、全額交割股、成交量占比。",
            "benchmark": bench, "summary": summarize(rows), "rows": rows}
     out_dir = Path(args.out)

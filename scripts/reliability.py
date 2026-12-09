@@ -133,7 +133,7 @@ def revenue_yoy(store, first_day, last_day):
     """{代號: ([可以用的第一天, ...], [年增率 %, ...])}：月營收規定次月 10 日前公布，M 月的營收從 M+1 月 11 日起才算知道
     （歷史資料是事後補抓的最終版本，少數公司更正過的數字會跟當時看到的不同）"""
     out = {}
-    month = add_month(first_day[:7], -3)   # 往前多抓，第一天就有「最新已公布」的月份
+    month = add_month(first_day[:7], -5)   # 往前多抓，第一天就有「最新已公布」的 3 個月
     while month <= last_day[:7]:
         avail = add_month(month, 1) + "-11"
         for ds in ("monthly_revenue", "tpex_monthly_revenue"):
@@ -157,12 +157,13 @@ def latest_yoy(rev, code, day):
     return vals[i] if i >= 0 else None
 
 
-def chunk_events(store, cal, i0, i1, end_i, keep=is_common, min_lots=MIN_LOTS, paths=frozenset()):
+def chunk_events(store, cal, i0, i1, end_i, keep=is_common, min_lots=MIN_LOTS, feat=False, on_series=None):
     """cal[i0]～cal[i1] 每一個交易日、每一檔（keep 篩選代號）產生
     (日期, 代號, 盤勢, (1/5/10 日超額報酬或 None), [(訊號, 等級, 是否新出現), ...], (買進角度 1/5/10 日報酬或 None), 策略)；
     策略：前 20 日均量不到 min_lots 張為 None，否則 {'names': 符合的策略, 'open': 隔天開盤買 5/10/20/60 日報酬,
-    'close': 當天收盤買 5/10/20/60 日報酬}（未扣成本）；符合 paths 裡任一個策略時再加上
-    'path'（price_path 的結果，投資組合回測用）與 'feat'（{'yoy': 月營收年增率, 'ret20': 20 日漲幅 %}）。
+    'close': 當天收盤買 5/10/20/60 日報酬}（未扣成本）；feat＝True 時再加上
+    'feat'（{'yoy': 月營收年增率, 'ret20': 20 日漲幅 %}，投資組合回測排序用）。
+    on_series(代號, s, days, 第一天在 days 的位置, 最後一天的位置, 月營收) 會在每檔開始前呼叫一次（投資組合回測用來取價格）。
     資料只載入 cal[i0 − LOOKBACK]～cal[min(end_i, i1 + 60)]，報酬超出 end_i 的是 None（pending）"""
     a, b = max(0, i0 - LOOKBACK), min(end_i, i1 + max(SHZ))
     days = cal[a:b + 1]
@@ -193,6 +194,8 @@ def chunk_events(store, cal, i0, i1, end_i, keep=is_common, min_lots=MIN_LOTS, p
     for code in sorted(series):
         s = series[code]
         cache, extra = {}, {}
+        if on_series is not None:
+            on_series(code, s, days, i0 - a, i1 - a, rev)
 
         def sig_at(k):
             if k not in cache:
@@ -219,15 +222,14 @@ def chunk_events(store, cal, i0, i1, end_i, keep=is_common, min_lots=MIN_LOTS, p
                      "yoy": latest_yoy(rev, code, t), "vol_ratio": vol_ratio, "t": T.entry_feats(s, s.pos[k])}
                 st = {"names": [name for name, _, cond in STRATEGIES if cond(f)],
                       "open": buy_returns(s, k, days, di, SHZ), "close": close_returns(s, k, ti, days, di, SHZ)}
-                if paths and paths.intersection(st["names"]):
+                if feat:
                     p = s.pos[k]
-                    st["path"] = price_path(s, ti, days, di)
                     st["feat"] = {"yoy": f["yoy"],
                                   "ret20": round((s.ac[p] / s.ac[p - 20] - 1) * 100, 2) if p >= 20 else None}
             yield t, code, reg[s.market[k]].get(t), xs, evs, buy_returns(s, k, days, di), st
 
 
-# price_path 的旗標
+# price_rows 的旗標
 NOT_TRADED, LIMIT_UP, LIMIT_DOWN, LIMIT_UP_OPEN, BELOW_MA20 = 1, 2, 4, 8, 16
 
 
@@ -250,52 +252,49 @@ def day_ratio(s, q, prev):
     return 1.0, None
 
 
-def price_path(s, ti, days, di, n=None):
-    """從 days[ti]（第 0 天）起每個交易日的 (收盤, 開盤, 旗標)，最多到第 n 天（預設 60）或資料最後一天。
-    價格從第 0 天的還原收盤起，用參考價逐日串接（配息、分割、減資都不會變成假的漲跌）；
-    停牌的日子收盤沿用前一天、開盤為 0、旗標 NOT_TRADED；漲停收盤 LIMIT_UP、跌停收盤 LIMIT_DOWN、
-    開盤就漲停 LIMIT_UP_OPEN、收盤低於 20 日均線 BELOW_MA20（均線用還原價）。
-    其他出場旗標見 technical.exit_flags。回傳 (array('f') 收盤, array('f') 開盤, array('I') 旗標)"""
-    n = max(SHZ) if n is None else n
+def day_point(s, q, prev):
+    """第 q 列（有收盤價）的 (收盤倍數, 開盤 ÷ 收盤, 旗標)：收盤倍數是相對前一個有收盤的列（prev，見 day_ratio）；
+    旗標：漲停收盤 LIMIT_UP、跌停收盤 LIMIT_DOWN、開盤就漲停 LIMIT_UP_OPEN（以參考價計算）、
+    收盤低於 20 日均線 BELOW_MA20，加上 technical.exit_flags 的出場旗標；沒有開盤價時開盤 ÷ 收盤為 0"""
+    day = s.d[q]
+    ratio, ref = day_ratio(s, q, prev)
+    f, lim = 0, limit_pct(day)
+    pct = s.pct[q]
+    if pct is not None and pct >= lim:
+        f |= LIMIT_UP
+    if pct is not None and pct <= -lim:
+        f |= LIMIT_DOWN
+    ofrac = 0.0
+    if s.o[q] and s.c[q]:
+        ofrac = s.o[q] / s.c[q]
+        ref = ref or (s.c[q] - s.chg[q] if s.chg[q] is not None else None)
+        if ref and (s.o[q] / ref - 1) * 100 >= lim:
+            f |= LIMIT_UP_OPEN
+    p = s.pos[q]
     m = T.tech(s)["ma20"]
-    closes, opens, flags = array("f"), array("f"), array("I")
-    last, prev = None, None
-    for j in range(n + 1):
-        if ti + j > di:
-            break
-        day = days[ti + j]
-        q = s.at.get(day)
+    if m[p] is not None and s.ac[p] < m[p]:
+        f |= BELOW_MA20
+    return ratio, ofrac, f | T.exit_flags(s, p)
+
+
+def price_rows(s, days, lo, hi):
+    """days[lo]～days[hi] 每天的 (收盤倍數, 開盤 ÷ 收盤, 旗標)：沒有收盤價（停牌、沒成交）的日子為 (1, 0, NOT_TRADED)。
+    收盤倍數連乘起來就是用參考價串接的價格（配息、分割、減資都不會變成假的漲跌）。
+    回傳 (array('f'), array('f'), array('H'))"""
+    ratio, ofrac, flags = array("f"), array("f"), array("H")
+    for ti in range(lo, hi + 1):
+        q = s.at.get(days[ti])
         if q is None or s.adj[q] is None:
-            closes.append(last or 0.0)
-            opens.append(0.0)
+            ratio.append(1.0)
+            ofrac.append(0.0)
             flags.append(NOT_TRADED)
             continue
-        f, lim = 0, limit_pct(day)
-        if last is None:
-            c, ref = s.adj[q], None
-        else:
-            ratio, ref = day_ratio(s, q, prev)
-            c = last * ratio
-        pct = s.pct[q]
-        if pct is not None and pct >= lim:
-            f |= LIMIT_UP
-        if pct is not None and pct <= -lim:
-            f |= LIMIT_DOWN
-        o = 0.0
-        if s.o[q] and s.c[q]:
-            o = s.o[q] * c / s.c[q]
-            ref = ref or (s.c[q] - s.chg[q] if s.chg[q] is not None else None)
-            if ref and (s.o[q] / ref - 1) * 100 >= lim:
-                f |= LIMIT_UP_OPEN
         p = s.pos[q]
-        if m[p] is not None and s.ac[p] < m[p]:
-            f |= BELOW_MA20
-        f |= T.exit_flags(s, p)
-        closes.append(c)
-        opens.append(o)
+        r, o, f = day_point(s, q, s.traded[p - 1] if p else None)
+        ratio.append(r if p else 1.0)   # 載入範圍裡第一次有收盤：沒有前一天可以比
+        ofrac.append(o)
         flags.append(f)
-        last, prev = c, q
-    return closes, opens, flags
+    return ratio, ofrac, flags
 
 
 def close_returns(s, k, ti, days, di, hz):
