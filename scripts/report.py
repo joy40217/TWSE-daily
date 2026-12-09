@@ -42,7 +42,7 @@ SIGNAL_TOP = 20          # 每種技術訊號最多列幾檔
 SIGNAL_KEYS = ("new_high", "new_low", "golden", "death", "volume_up", "volume_down", "volume")
 SIGNAL_MIN_VALUE = 1e8   # 當日成交金額低於 1 億的股票不列入技術訊號，避免冷門股雜訊
 YI = 1e8                 # 億
-REPORT_VERSION = 4       # 報告格式改變時加 1，舊的報告會在下次執行時全部重新產生
+REPORT_VERSION = 5       # 報告格式改變時加 1，舊的報告會在下次執行時全部重新產生
 REFRESH_DAYS = 2         # 最近幾個交易日每次都重新產生（資料公布後可能更正、注意股等可能晚點才公布）
 # 類股指數中的大分類（底下還有細分類股），列最強、最弱類股時不算
 SECTOR_GROUPS = {"水泥窯製類", "塑膠化工類", "機電類", "化學生技醫療類", "電子工業類"}
@@ -167,16 +167,17 @@ def scan_streaks(con, have, days, targets):
 
 
 class Revenue:
-    """月營收年增率排行與營收創新高（上市一般股票，當月營收至少 1 億元）；每個月份只算一次"""
+    """月營收年增率排行與營收創新高（上市一般股票，當月營收至少 1 億元；年增率排行另外要去年同月營收至少 1 億元，
+    不然營建股這類去年同月幾乎沒有營收的，年增率動輒幾萬 %，會佔滿排行）；每個月份只算一次"""
 
     def __init__(self, con, have):
-        self.rows = defaultdict(list)    # 年月 -> [(代號, 名稱, 營收, 年增, 月增)]
+        self.rows = defaultdict(list)    # 年月 -> [(代號, 名稱, 營收, 年增, 月增, 去年同月營收)]
         if "monthly_revenue" in have:
-            for code, name, ym, rev, yoy, mom in con.execute(
+            for code, name, ym, rev, yoy, mom, last in con.execute(
                     'SELECT "公司代號", "公司名稱", _key, "營業收入-當月營收", "營業收入-去年同月增減(%)", '
-                    '"營業收入-上月比較增減(%)" FROM monthly_revenue'):
+                    '"營業收入-上月比較增減(%)", "營業收入-去年當月營收" FROM monthly_revenue'):
                 if num(rev) is not None and is_stock(str(code).strip()):
-                    self.rows[ym].append((str(code).strip(), name, num(rev), num(yoy), num(mom)))
+                    self.rows[ym].append((str(code).strip(), name, num(rev), num(yoy), num(mom), num(last)))
         self.months = sorted(self.rows)
         self.cache = {}
 
@@ -190,12 +191,13 @@ class Revenue:
             for m in self.months:
                 if m >= month:
                     break
-                for code, _, rev, _, _ in self.rows[m]:
+                for code, _, rev, *_ in self.rows[m]:
                     best[code] = (max(best.get(code, (0, 0))[0], rev), best.get(code, (0, 0))[1] + 1)
             items = [r for r in self.rows[month] if r[2] >= 1e5]   # 千元
             highs = sorted((r for r in items if best.get(r[0], (0, 0))[1] >= 36 and r[2] > best[r[0]][0]),
                            key=lambda r: -r[2])   # 至少有 3 年的紀錄才算創新高
-            self.cache[month] = (sorted((r for r in items if r[3] is not None), key=lambda r: -r[3]), highs)
+            grow = (r for r in items if r[3] is not None and (r[5] or 0) >= 1e5)
+            self.cache[month] = (sorted(grow, key=lambda r: -r[3]), highs)
         return self.cache[month]
 
     def lists(self, day, stocks):

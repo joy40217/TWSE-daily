@@ -268,7 +268,7 @@ function renderRevenue(r) {
   const items = revenueTab === "yoy" ? rv.yoy : rv.high.items;
   $("revenue").innerHTML = `<div class="panel-head"><h2>月營收（${rv.month}）</h2><div class="tabs">${tabs}</div></div>` +
     table(items, cols, "沒有符合的公司", SHOW) +
-    `<p class="note">上市公司當月營收 1 億元以上。創新高是比過去所有月份都高（至少要有 3 年紀錄），依營收排序` +
+    `<p class="note">上市公司當月營收 1 億元以上；年增率排行另外要去年同月也有 1 億元以上（不然營建股交屋這類去年幾乎沒有營收的，年增率動輒幾萬 %）。創新高是比過去所有月份都高（至少要有 3 年紀錄），依營收排序` +
     (rv.high.count > rv.high.items.length ? `，共 ${rv.high.count} 家，列出前 ${rv.high.items.length} 家` : "") +
     `。收盤、漲跌是這個交易日的。</p>`;
 }
