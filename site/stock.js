@@ -16,9 +16,11 @@ let adjust = true;
 let range = 250;
 const charts = {};
 
-// 還原權息因子：除權息日「之前」的價格乘上之後各次（參考價 / 除權息前收盤價）的連乘積，跟 build_db.py 相同
+// 還原權息因子：除權息日「之前」的價格乘上之後各次（參考價 / 除權息前收盤價）的連乘積，跟 build_db.py 相同；
+// 減資、面額變更（分割）的因子在 sp（從參考價推導），一起連乘
 function adjFactors() {
-  const ev = S.ex.filter(([, , , before, ref]) => before > 0 && ref).map(([d, , , before, ref]) => [d, ref / before]);
+  const ev = S.ex.filter(([, , , before, ref]) => before > 0 && ref).map(([d, , , before, ref]) => [d, ref / before])
+    .concat(S.sp || []).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   const out = new Array(S.d.length);
   let p = 1, j = ev.length - 1;
   for (let i = S.d.length - 1; i >= 0; i--) {
@@ -231,7 +233,9 @@ function buildPriceChart() {
     [k, chart.addLineSeries({ ...LINE, color: css("--bb"), lineStyle: k === "mid" ? 2 : 0 })]);
   const exDays = new Set(S.d);
   const exMarkers = S.ex.filter(([d]) => exDays.has(d))
-    .map(([d, type]) => ({ time: d, position: "belowBar", shape: "circle", color: css("--accent"), text: `除${type}` }));
+    .map(([d, type]) => ({ time: d, position: "belowBar", shape: "circle", color: css("--accent"), text: `除${type}` }))
+    .concat((S.sp || []).filter(([d]) => exDays.has(d))   // 參考價高於前一天收盤是減資，低於是分割
+      .map(([d, f]) => ({ time: d, position: "belowBar", shape: "circle", color: css("--accent"), text: f > 1 ? "減資" : "分割" })));
   // 事件標記（可關閉）：注意股小點、處置開始日、無成交日（標在前一個交易日，沒有 K 棒的日子放不了標記）
   const evMarkers = [
     ...S.nt.filter(([d]) => exDays.has(d)).map(([d]) => ({ time: d, position: "aboveBar", shape: "circle", size: 0.5, color: css("--trust") })),

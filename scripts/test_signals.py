@@ -1,6 +1,6 @@
 """signals.py 的測試：python -m unittest scripts/test_signals.py（或 python scripts/test_signals.py）
 
-- 用小型假資料測停牌、上市不滿 60 天、除權息、上櫃融資空白、注意／處置、休市推算、均線邊界、持股、回測
+- 用小型假資料測停牌、上市不滿 60 天、除權息、減資與分割（從參考價推導）、上櫃融資空白、注意／處置、休市推算、均線邊界、持股、回測
 - 跟網站摘要對數字：site/data/summary/ 存在（本機跑過 report.py）才跑，全部個股逐檔比對
 """
 import datetime as dt
@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_db  # noqa: E402
 import signals  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -39,7 +40,8 @@ def write(path, header, rows):
 
 def make_data(root, days, stocks, notice=None, disposition=None, forecast=(), holidays=()):
     """stocks: {代號: {"market": 上市/上櫃, "close": [每天收盤，None＝停牌沒有這一列], "vol": 張, "fi"/"tr"/"dl": [張],
-    "mf": [融資餘額，None＝空白], "ex": {第幾天: (除權息前收盤, 參考價)}}}"""
+    "mf": [融資餘額，None＝空白], "ex": {第幾天: (除權息前收盤, 參考價)},
+    "ref": {第幾天: 參考價（減資、分割，漲跌價差跟它比）}, "blank": {有列但沒成交的第幾天}, "zero": {漲跌價差記成 0 的第幾天}}}"""
     root = Path(root)
     stocks = {"9990": {"close": [50] * len(days)}, "9991": {"market": "上櫃", "close": [50] * len(days)}, **stocks}
     for i, day in enumerate(days):
@@ -50,7 +52,11 @@ def make_data(root, days, stocks, notice=None, disposition=None, forecast=(), ho
         for prefix, market in (("", "上市"), ("tpex_", "上櫃")):
             price, inst, margin, ex = [], [], [], []
             for code, st in stocks.items():
-                if st.get("market", "上市") != market or st["close"][i] is None:
+                if st.get("market", "上市") != market:
+                    continue
+                if st["close"][i] is None:
+                    if i in st.get("blank", ()):
+                        price.append([roc(day), code, f"N{code}", 0, 0, "", "", "", "", "", 0])
                     continue
                 c = st["close"][i]
                 prev = next((x for x in reversed(st["close"][:i]) if x is not None), None)
@@ -58,7 +64,9 @@ def make_data(root, days, stocks, notice=None, disposition=None, forecast=(), ho
                     before, ref = st["ex"][i]
                     ex.append([day, code, code, before, ref, "息"])
                     prev = ref
-                chg = round(c - prev, 2) if prev is not None else 0
+                if i in st.get("ref", {}):
+                    prev = st["ref"][i]
+                chg = round(c - prev, 2) if prev is not None and i not in st.get("zero", ()) else 0
                 vol = st.get("vol", [1000] * len(days))[i]
                 price.append([roc(day), code, f"N{code}", vol * 1000, 0, c, c, c, c, chg, 1])
                 fi, tr, dl = (st.get(k, [0] * len(days))[i] for k in ("fi", "tr", "dl"))
@@ -292,6 +300,114 @@ def m(close, ma20=None, ma60=None, high=None, low=None, date=""):
             "low_60": low if low is not None else close, "date": date}
 
 
+class RefEvents(unittest.TestCase):
+    """減資、面額變更（分割）：資料裡沒有事件，從參考價（收盤 − 漲跌價差）推導（build_db.ref_events）"""
+
+    def series(self, days, close, chg, events=()):
+        s = signals.Series("2330")
+        s.d, s.c, s.chg = list(days), list(close), list(chg)
+        return s.finish(list(events))
+
+    def test_capital_reduction(self):
+        # 減資停牌後 3.1 變 12.1，參考價 12.4（＝ 3.1 × 4）
+        days = ["2016-09-29", "2016-09-30", "2016-10-17", "2016-10-18"]
+        s = self.series(days, [2.88, 3.10, 12.10, 12.25], [0.24, 0.22, -0.30, 0.15])
+        self.assertEqual(build_db.ref_events(days, s.c, s.chg), [("2016-10-17", 12.4 / 3.1)])
+        self.assertEqual(s.adj, [11.52, 12.4, 12.1, 12.25])
+        self.assertAlmostEqual(s.ac[2] / s.ac[1] - 1, -0.3 / 12.4)   # 復牌那天是小跌，不是漲 290%
+
+    def test_split(self):
+        # 一拆四：188.65 變 47.57，參考價 47.16
+        days = ["2025-06-09", "2025-06-10", "2025-06-18", "2025-06-19"]
+        s = self.series(days, [183.70, 188.65, 47.57, 47.10], [1.75, 4.95, 0.41, -0.47])
+        f = (47.57 - 0.41) / 188.65
+        self.assertEqual(build_db.ref_events(days, s.c, s.chg), [("2025-06-18", f)])
+        self.assertEqual(s.adj[:2], [round(183.70 * f, 4), round(188.65 * f, 4)])
+        self.assertEqual(s.adj[2:], [47.57, 47.10])
+        self.assertAlmostEqual(s.adj[1], 47.16, places=4)
+
+    def test_untraded_row_between_is_not_used(self):
+        # 冷門股：中間有「有列但沒成交」的日子，之後的漲跌價差不是跟前一個收盤比，推不出參考價
+        days = ["2016-10-19", "2016-10-20", "2016-10-21", "2016-10-24", "2016-10-26"]
+        close, chg = [12.05, 11.10, None, None, 11.15], [-0.20, -0.95, None, None, 1.00]
+        self.assertEqual(build_db.ref_events(days, close, chg), [])
+        self.assertEqual(self.series(days, close, chg).adj, close)
+
+    def test_change_recorded_as_zero(self):
+        # 歷史資料把漲跌價差記成 0：推不出參考價，也不能把 0 當成「參考價＝收盤」
+        days = ["2015-03-02", "2015-03-03"]
+        self.assertEqual(build_db.ref_events(days, [10.0, 40.0], [0.1, 0.0]), [])
+        self.assertEqual(build_db.ref_events(days, [10.0, 40.0], [0.1, None]), [])
+
+    def test_normal_days_and_limit_moves(self):
+        days = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08"]
+        close, chg = [100.0, 110.0, 99.0, 99.5], [1.0, 10.0, -11.0, 0.5]   # 漲停、跌停：參考價就是前一天收盤
+        self.assertEqual(build_db.ref_events(days, close, chg), [])
+        self.assertEqual(self.series(days, close, chg).adj, close)
+
+    def test_ex_rights_day_uses_ex_event_only(self):
+        # 配股除權：參考價偏離超過 5%，但已有除權息事件，不重複算
+        days = ["2026-07-01", "2026-07-02", "2026-07-03"]
+        close, chg = [100.0, 80.0, 81.0], [0.0, -3.33, 1.0]
+        events = [("2026-07-02", 83.33 / 100.0)]
+        self.assertEqual(build_db.ref_events(days, close, chg, {"2026-07-02"}), [])
+        self.assertEqual(self.series(days, close, chg, events).adj, [83.33, 80.0, 81.0])
+
+    def test_ex_rights_on_typhoon_day(self):
+        # 除權息日遇到颱風休市：紀錄的日期是休市那天（07-25），復市那天（07-26）不能再推導一次
+        days = ["2024-07-23", "2024-07-26"]
+        close, chg = [100.0, 92.0], [0.0, -1.0]
+        events = [("2024-07-25", 93.0 / 100.0)]
+        self.assertEqual(build_db.ref_events(days, close, chg, ["2024-07-25"]), [])
+        self.assertEqual(self.series(days, close, chg, events).adj, [93.0, 92.0])
+
+    def test_build_db_matches_signals(self):
+        # build_db 的 stock_day_adj 跟 signals 的還原價相同（上市、上櫃合在一起，跨市場也算相鄰）
+        import sqlite3
+        con = sqlite3.connect(":memory:")
+        cols = ["_key", "Code", "Name", "OpeningPrice", "HighestPrice", "LowestPrice", "ClosingPrice",
+                "TradeVolume", "TradeValue", "Transaction", "Change"]
+        for t in ("stock_day_all", "tpex_stock_day_all", "ex_rights"):
+            c = cols if t != "ex_rights" else ["_key", "股票代號", "除權息前收盤價", "除權息參考價"]
+            con.execute(f'CREATE TABLE {t} ({", ".join(chr(34) + x + chr(34) + " TEXT" for x in c)})')
+        rows = [("2025-06-09", "0050", "183.70", "1.75", "tpex_stock_day_all"),
+                ("2025-06-10", "0050", "188.65", "4.95", "stock_day_all"),
+                ("2025-06-18", "0050", "47.57", "0.41", "stock_day_all"),
+                ("2025-07-21", "0050", "46.00", "-1.00", "stock_day_all"),
+                ("2025-06-10", "2317", "200.00", "2.00", "stock_day_all"),
+                ("2025-06-11", "2317", "", "", "stock_day_all"),
+                ("2025-06-12", "2317", "100.00", "1.00", "stock_day_all")]
+        for day, code, c, chg, t in rows:
+            con.execute(f"INSERT INTO {t} VALUES ({','.join('?' * len(cols))})",
+                        (day, code, "N", c, c, c, c, "1000", "0", "1", chg))
+        con.execute("INSERT INTO ex_rights VALUES ('2025-07-21', '0050', '47.00', '47.00')")
+        build_db.build_adjusted(con)
+        got = {}
+        for code, day, adj in con.execute("SELECT code, date, adj_close FROM stock_day_adj ORDER BY code, date"):
+            got.setdefault(code, []).append(adj)
+        for code, events in (("0050", [("2025-07-21", 1.0)]), ("2317", [])):
+            rs = sorted(r for r in rows if r[1] == code)
+            s = self.series([r[0] for r in rs], [build_db.num(r[2]) for r in rs], [build_db.num(r[3]) for r in rs], events)
+            self.assertEqual(got[code], s.adj, code)
+        self.assertAlmostEqual(got["0050"][1], 47.16, places=4)
+        self.assertEqual(got["2317"], [200.0, None, 100.0])   # 中間沒成交：不推導
+
+    def test_signal_matrix_after_split(self):
+        days = bizdays("2026-01-05", 150)
+        n = len(days)
+        close = [100.0 + (i % 2) * 2 for i in range(n - 1)] + [None]
+        close[-1] = 25.25                     # 一拆四：前一天 100 或 102，參考價 ÷ 4，收盤小跌
+        ref = close[-2] / 4
+        with tempfile.TemporaryDirectory() as tmp:
+            make_data(tmp, days, {"0050": {"close": close, "ref": {n - 1: ref}}})
+            _, sig, _ = run(tmp, days[-1], ["0050"])
+        s = sig["stocks"]["0050"]
+        self.assertEqual(s["pct"], round((25.25 - ref) / ref * 100, 2))
+        self.assertAlmostEqual(s["ma20"], (sum(close[-20:-1]) / 4 + 25.25) / 20, places=2)
+        for key in ("low60", "high60", "cross_down"):
+            self.assertFalse(cell(sig, "0050", key).startswith("●"), key)
+
+
 class Holdings(unittest.TestCase):
     def out(self, cost, *days):
         """days：由舊到新的每日指標，最後一個是今天"""
@@ -355,7 +471,6 @@ class Holdings(unittest.TestCase):
 SUMMARY = ROOT / "site" / "data" / "summary"
 
 
-@unittest.skipUnless(SUMMARY.is_dir() and any(SUMMARY.glob("*.json")), "沒有 site/data/summary（本機先跑 report.py）")
 class HolidayFiles(unittest.TestCase):
     """休市表每年一個檔：今年的不會因為明年的公布而消失"""
     HEADER = ["Name", "Date", "Weekday", "Description"]
@@ -385,6 +500,7 @@ class HolidayFiles(unittest.TestCase):
                          {"2026": ["行憲紀念日"], "2027": ["中華民國開國紀念日", "說明"]})
 
 
+@unittest.skipUnless(SUMMARY.is_dir() and any(SUMMARY.glob("*.json")), "沒有 site/data/summary（本機先跑 report.py）")
 class MatchesWebsite(unittest.TestCase):
     """跟網站摘要逐檔對數字（全部個股，不挑代號）"""
 

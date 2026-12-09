@@ -21,7 +21,8 @@
 stdout 只印一行摘要。結束代碼：0 完成；2 完成但當天必要資料不齊（ready 會標明，排程任務等幾分鐘重新 clone 再跑）；
 1 程式錯誤。
 
-均線、60 日高低、RSI、N 日漲跌、回測報酬一律用還原權息收盤價（跟網站 summary 相同，算法共用 build_db.adjust_factors）；
+均線、60 日高低、RSI、N 日漲跌、回測報酬一律用還原權息收盤價（跟網站 summary 相同，算法共用 build_db.adjust_factors，
+減資、分割從參考價推導，見 build_db.ref_events）；
 成交量、法人、融資用原始數字；給人看的收盤價是原始收盤價。欄位定義見 README「自選股訊號腳本」與各函式說明。
 """
 import argparse
@@ -183,7 +184,7 @@ class Series:
 
     def finish(self, events):
         self.adj = [None if c is None else round(c * f, 4)
-                    for c, f in zip(self.c, build_db.adjust_factors(events, self.d))]
+                    for c, f in zip(self.c, build_db.adjust_factors(events, self.d, self.c, self.chg))]
         self.at = {day: i for i, day in enumerate(self.d)}
         self.traded = [i for i, x in enumerate(self.adj) if x is not None]
         self.pos = {k: p for p, k in enumerate(self.traded)}

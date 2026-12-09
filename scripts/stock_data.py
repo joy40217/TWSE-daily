@@ -6,13 +6,14 @@
 上櫃轉上市的股票會有完整歷史。market 是最後交易日所在的市場（上市 / 上櫃）。
 
 每檔一個 JSON，欄位依日期對齊成陣列（d 是日期，其他陣列的第 i 個值對應 d[i]，沒有資料為 null）：
-    o h l c   原始開高低收（還原權息價由網頁用 ex 計算，跟 build_db.py 的算法相同）
+    o h l c   原始開高低收（還原權息價由網頁用 ex、sp 計算，跟 build_db.py 的算法相同）
     chg       證交所、櫃買中心公布的漲跌價差（除權息日是跟參考價比）
     v         成交量（張）          val  成交金額（百萬元）
     fi tr dl  外資、投信、自營商買賣超（張）
     mf ms     融資、融券餘額（張）       ml  融資限額（張）
     pe dy pb  本益比、殖利率(%)、股價淨值比；配股後官方還沒換成新股數的期間已修正（見 restate_valuation()）
     ex        除權息紀錄 [[日期, 權/息, 權值+息值, 除權息前收盤價, 除權息參考價], ...]
+    sp        從參考價推導的減資、面額變更（分割）[[日期, 因子（參考價 / 前一天收盤）], ...]（見 build_db.ref_events()）
     rev       月營收 [[年月, 營收(千元), 年增率(%), 月增率(%), 累計營收(千元), 累計年增率(%)], ...]
     nt        注意股紀錄 [[日期, 注意交易資訊], ...]
     dp        處置紀錄 [[開始日, 結束日, 處置措施, 處置條件], ...]
@@ -296,6 +297,9 @@ def stock_json(con, have, code, days, dt_days):
     ex = by_code(con, have, "ex_rights", "股票代號", code)
     out["ex"] = [[day, r["權/息"], num(r["權值+息值"]), num(r["除權息前收盤價"]), num(r["除權息參考價"])]
                  for day, r in sorted(ex.items())]
+    # 減資、面額變更（分割）：資料裡沒有，從參考價推導（同 build_db.ref_events()，網頁還原價跟 ex 一起連乘）
+    ex_days = [x[0] for x in out["ex"] if x[3] and x[3] > 0 and x[4]]
+    out["sp"] = [[day, f] for day, f in build_db.ref_events(d, out["c"], out["chg"], ex_days)]
 
     rev = by_code(con, have, "monthly_revenue", "公司代號", code)
     out["rev"] = [[ym, num(r["營業收入-當月營收"]), num(r["營業收入-去年同月增減(%)"]), num(r["營業收入-上月比較增減(%)"]),
