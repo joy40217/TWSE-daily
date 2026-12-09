@@ -1,7 +1,9 @@
 """portfolio.py 的測試：python -m unittest scripts/test_portfolio.py
 
 - 價格路徑：漲停、跌停、停牌、月線旗標
-- 模擬：持有天數、成本、檔數上限與排序、漲停買不到、跌停賣不掉、不重複持有、大盤濾網、隔天開盤買、停損、趨勢出場
+- 模擬：持有天數、成本、檔數上限與排序、漲停買不到、跌停賣不掉、不重複持有、大盤濾網、隔天開盤買、
+  停損、移動停利、停利、技術指標出場
+- 技術指標：均線、連續紅黑 K、黃金交叉、KD、MACD、出場旗標
 - 績效計算、整支程式跑得完
 """
 import json
@@ -10,11 +12,13 @@ import tempfile
 import unittest
 from array import array
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import portfolio as P  # noqa: E402
 import reliability as R  # noqa: E402
 import signals  # noqa: E402
+import technical as TA  # noqa: E402
 from test_reliability import random_stocks  # noqa: E402
 from test_signals import bizdays, make_data  # noqa: E402
 
@@ -27,14 +31,14 @@ def path(closes, flags=None, opens=None):
 
 
 def plan(**kw):
-    p = {"name": "A", "entry": "close", "slots": 2, "hold": 3, "stop": None, "trend": False, "filter": False,
-         "rank": "yoy", "desc": True}
+    p = {"name": "A", "entry": "close", "slots": 2, "filter": False, "hold": 3, "stop": None, "trail": None,
+         "take": None, "mask": 0}
     p.update(kw)
     return p
 
 
 def cand(code, p, reg="up", yoy=10.0, names=("A",)):
-    return (code, reg, names, {"yoy": yoy, "ret20": None}, p)
+    return (code, reg, names, yoy, None, p)
 
 
 ROUND_TRIP = (1 - P.SLIP / 100) * (1 - (R.FEE + R.TAX) / 100) / ((1 + P.SLIP / 100) * (1 + R.FEE / 100))
@@ -99,7 +103,9 @@ class Simulate(unittest.TestCase):
         lu = path(flat, flags=[R.LIMIT_UP] + [0] * 9)
         cs = {DAYS[0]: [cand("1101", path(flat), yoy=5), cand("2330", lu, yoy=50), cand("2317", path(flat), yoy=30),
                         cand("3008", path(flat), yoy=None)]}
-        sim = P.simulate(DAYS, cs, plan(slots=2))
+        ranked = P.ranked(cs, "A", "yoy", True)
+        self.assertEqual([c[0] for c in ranked[DAYS[0]]], ["2330", "2317", "1101", "3008"])
+        sim = P.simulate(DAYS, ranked, plan(slots=2))
         self.assertEqual(sorted(t[0] for t in sim["trades"]), ["1101", "2317"])   # 2330 漲停買不到，換下一檔
 
     def test_no_double_holding_and_filter(self):
@@ -119,13 +125,71 @@ class Simulate(unittest.TestCase):
         p = path([100.0, 95.0, 89.0, 89.0, 89.0] + [89.0] * 5, flags=[0, R.BELOW_MA20] + [0] * 8)
         cs = {DAYS[0]: [cand("1101", p)]}
         self.assertEqual(P.simulate(DAYS, cs, plan(hold=8, stop=10))["trades"][0][4], 2)
-        self.assertEqual(P.simulate(DAYS, cs, plan(hold=8, trend=True))["trades"][0][4], 1)
+        self.assertEqual(P.simulate(DAYS, cs, plan(hold=8, mask=R.BELOW_MA20))["trades"][0][4], 1)
+        self.assertEqual(P.simulate(DAYS, cs, plan(hold=8, mask=TA.BLACK3))["trades"][0][4], 8)
         self.assertEqual(P.simulate(DAYS, cs, plan(hold=8))["trades"][0][4], 8)
+
+    def test_trailing_stop_and_take_profit(self):
+        p = path([100.0, 110.0, 120.0, 105.0, 101.0, 130.0] + [130.0] * 4)
+        cs = {DAYS[0]: [cand("1101", p)]}
+        self.assertEqual(P.simulate(DAYS, cs, plan(hold=8, trail=10))["trades"][0][4], 3)   # 120 回落到 105（−12.5%）
+        self.assertEqual(P.simulate(DAYS, cs, plan(hold=8, take=15))["trades"][0][4], 2)    # 漲到 120（+20%）
+
+    def test_every_exit_is_defined(self):
+        for _, entries, exits in P.GROUPS:
+            for name, rank, desc in entries:
+                self.assertIn(name, R.PRICE_ONLY)
+                self.assertIn((rank, desc), P.RANK_WORD)
+            for ex in exits:
+                self.assertIn(ex, P.EXITS)
 
     def test_data_end_keeps_position(self):
         sim = P.simulate(DAYS[:3], {DAYS[0]: [cand("1101", path([100.0, 110.0, 120.0]))]}, plan(hold=10, slots=1))
         self.assertEqual(sim["trades"], [])
         self.assertAlmostEqual(sim["equity"][-1], 1.2 / (1 + P.SLIP / 100) / (1 + R.FEE / 100), places=5)
+
+
+def fake_series(closes, opens=None):
+    """technical.tech 需要的欄位（全部有交易、還原因子 1）"""
+    n = len(closes)
+    opens = opens or closes
+    return SimpleNamespace(ac=list(closes), traded=list(range(n)), c=list(closes), o=list(opens),
+                           h=[max(a, b) for a, b in zip(closes, opens)], l=[min(a, b) for a, b in zip(closes, opens)],
+                           rsi=signals.wilder_rsi(list(closes)))
+
+
+class Technical(unittest.TestCase):
+    def test_helpers(self):
+        self.assertEqual(TA.sma([1, 2, 3, 4], 2), [None, 1.5, 2.5, 3.5])
+        self.assertEqual(TA.runs([True, True, False, True]), [1, 2, 0, 1])
+        self.assertEqual(TA.ema([10, 10, 10], 3), [10, 10, 10])
+
+    def test_candles_and_exit_flags(self):
+        closes = [100.0] * 25 + [101, 102, 103, 102, 101, 100]
+        opens = [100.0] * 25 + [100, 101, 102, 103, 102, 101]
+        s = fake_series(closes, opens)
+        f = TA.entry_feats(s, 27)
+        self.assertEqual((f["red_run"], f["black_run"]), (3, 0))
+        self.assertEqual(TA.entry_feats(s, 30)["black_run"], 3)
+        self.assertTrue(TA.exit_flags(s, 30) & TA.BLACK3)
+        self.assertFalse(TA.exit_flags(s, 29) & TA.BLACK3)
+        self.assertTrue(TA.exit_flags(s, 29) & TA.BLACK2)
+        self.assertTrue(TA.exit_flags(s, 30) & TA.BELOW_MA5)
+
+    def test_crosses_and_oscillators(self):
+        closes = [100.0 - i * 0.5 for i in range(40)] + [80.0 + i * 2 for i in range(30)]
+        s = fake_series(closes)
+        gc = [p for p in range(len(closes)) if TA.entry_feats(s, p)["gc_5_20"]]
+        self.assertEqual(len(gc), 1)
+        t = TA.tech(s)
+        p = gc[0]
+        self.assertTrue(t["ma5"][p] > t["ma20"][p] and t["ma5"][p - 1] <= t["ma20"][p - 1])
+        self.assertTrue(TA.entry_feats(s, p)["above_ma20"])
+        self.assertTrue(all(0 <= x <= 100 for x in t["k"] if x is not None))
+        self.assertIsNone(t["hist"][32])
+        self.assertIsNotNone(t["hist"][33])
+        self.assertEqual(sum(1 for q in range(len(closes)) if TA.entry_feats(s, q)["macd_up"]), 1)
+        self.assertTrue(any(TA.entry_feats(s, q)["kd_gc"] for q in range(40, 45)))
 
 
 class Metrics(unittest.TestCase):

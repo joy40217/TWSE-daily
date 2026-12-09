@@ -235,13 +235,20 @@ class Aggregation(unittest.TestCase):
 
     def test_strategy_conditions(self):
         f = {"sig": {"high60": (2, ""), "inst_buy": (1, ""), "vol_up": (2, "")}, "first": {"high60": True},
-             "down_days": 0, "yoy": 25.0}
+             "down_days": 0, "yoy": 25.0, "vol_ratio": 2.0, "t": {}}
         hit = [name for name, _, cond in R.STRATEGIES if cond(f)]
         self.assertEqual(hit, ["新高●", "新高●（第一次）", "新高●＋法人連買", "新高●＋營收年增>0", "新高●＋營收年增≥20%",
                                "新高●＋法人連買＋營收年增>0"])
-        f = {"sig": {"low60": (2, ""), "vol_down": (2, "")}, "first": {}, "down_days": 6, "yoy": None}
+        f = {"sig": {"low60": (2, ""), "vol_down": (2, "")}, "first": {}, "down_days": 6, "yoy": None,
+             "vol_ratio": None, "t": {}}
         self.assertEqual([name for name, _, cond in R.STRATEGIES if cond(f)],
                          ["新低●", "爆量跌●", "連跌≥5天", "新低●＋爆量跌", "新低●＋連跌≥5天＋爆量跌"])
+        f = {"sig": {}, "first": {}, "down_days": 0, "yoy": 5.0, "vol_ratio": 1.6,
+             "t": {"gc_5_20": True, "break_hi20": True, "kd_gc": True, "k": 25.0, "above_ma60": True,
+                   "prev_black_run": 3, "red_run": 1}}
+        self.assertEqual([name for name, _, cond in R.STRATEGIES if cond(f)],
+                         ["連 3 黑K後紅K", "黃金交叉 5/20", "黃金交叉 5/20＋營收年增>0", "KD 低檔黃金交叉",
+                          "KD 低檔黃金交叉＋站上季線", "突破 20 日高點", "突破 20 日高點＋量比≥1.5"])
 
     def test_revenue_known_from_11th_of_next_month(self):
         with tempfile.TemporaryDirectory() as tmp:

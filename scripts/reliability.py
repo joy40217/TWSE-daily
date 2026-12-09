@@ -38,6 +38,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import signals as S  # noqa: E402
+import technical as T  # noqa: E402
 
 LOOKBACK = S.WINDOW   # 每段往前多載的交易日，跟每天跑 signals.py 一樣（很少交易的股票 60 個交易日可能跨很久）
 REGIME_MA = 60
@@ -53,8 +54,15 @@ def lv(sig, key):
     return sig[key][0] if key in sig else 0
 
 
+def tk(f, key, default=0):
+    """技術指標條件（technical.entry_feats；沒有資料時為 default）"""
+    v = f["t"].get(key)
+    return default if v is None else v
+
+
 # 策略：(名稱, 收盤前就知道（只用價格、量、已公布的月營收，可以當天收盤買）, 條件)；
-# f 是 {'sig': 訊號 {key: (等級, 文字)}, 'first': {key: 是否新出現}, 'down_days': 連跌天數, 'yoy': 最新已公布的月營收年增率}
+# f 是 {'sig': 訊號 {key: (等級, 文字)}, 'first': {key: 是否新出現}, 'down_days': 連跌天數, 'yoy': 最新已公布的月營收年增率,
+#        'vol_ratio': 量比（當天量 ÷ 前 20 日均量）, 't': 技術指標條件（technical.entry_feats）}
 STRATEGIES = (
     ("新高●", True, lambda f: lv(f["sig"], "high60") == 2),
     ("新高●（第一次）", True, lambda f: lv(f["sig"], "high60") == 2 and f["first"].get("high60", False)),
@@ -73,6 +81,25 @@ STRATEGIES = (
     ("新低●＋爆量跌", True, lambda f: lv(f["sig"], "low60") == 2 and lv(f["sig"], "vol_down") == 2),
     ("新低●＋連跌≥5天＋爆量跌", True,
      lambda f: lv(f["sig"], "low60") == 2 and f["down_days"] >= 5 and lv(f["sig"], "vol_down") == 2),
+    # 技術指標（都是收盤前就知道的條件）
+    ("連 3 紅K", True, lambda f: tk(f, "red_run") == 3),
+    ("連 3 黑K後紅K", True, lambda f: tk(f, "prev_black_run") >= 3 and tk(f, "red_run") == 1),
+    ("突破月線", True, lambda f: tk(f, "cross_ma20")),
+    ("突破季線", True, lambda f: tk(f, "cross_ma60")),
+    ("回測月線（月線向上）", True, lambda f: tk(f, "touch_ma20") and tk(f, "ma20_rising")),
+    ("回測月線＋站上季線", True, lambda f: tk(f, "touch_ma20") and tk(f, "ma20_rising") and tk(f, "above_ma60")),
+    ("黃金交叉 5/20", True, lambda f: tk(f, "gc_5_20")),
+    ("黃金交叉 5/20＋營收年增>0", True, lambda f: tk(f, "gc_5_20") and (f["yoy"] or 0) > 0),
+    ("黃金交叉 20/60", True, lambda f: tk(f, "gc_20_60")),
+    ("均線多頭排列（第一天）", True, lambda f: tk(f, "align_first")),
+    ("KD 低檔黃金交叉", True, lambda f: tk(f, "kd_gc") and tk(f, "k", 100) < 30),
+    ("KD 低檔黃金交叉＋站上季線", True, lambda f: tk(f, "kd_gc") and tk(f, "k", 100) < 30 and tk(f, "above_ma60")),
+    ("MACD 柱翻正", True, lambda f: tk(f, "macd_up")),
+    ("RSI 回升到 30 以上", True, lambda f: tk(f, "rsi_up30")),
+    ("突破 20 日高點", True, lambda f: tk(f, "break_hi20")),
+    ("突破 20 日高點＋量比≥1.5", True, lambda f: tk(f, "break_hi20") and (f["vol_ratio"] or 0) >= 1.5),
+    ("突破布林上軌", True, lambda f: tk(f, "boll_up")),
+    ("跌破布林下軌", True, lambda f: tk(f, "boll_dn")),
 )
 PRICE_ONLY = {name: price for name, price, _ in STRATEGIES}
 
@@ -171,7 +198,7 @@ def chunk_events(store, cal, i0, i1, end_i, keep=is_common, min_lots=MIN_LOTS, p
             if k not in cache:
                 if k is not None and k in s.pos:
                     m = S.snapshot(s, k, ctx)
-                    cache[k], extra[k] = S.signals(m, ctx), (m["vol_avg20"], m["down_days"])
+                    cache[k], extra[k] = S.signals(m, ctx), (m["vol_avg20"], m["down_days"], m["vol_ratio"])
                 else:
                     cache[k] = {}
             return cache[k]
@@ -185,11 +212,11 @@ def chunk_events(store, cal, i0, i1, end_i, keep=is_common, min_lots=MIN_LOTS, p
             now, before = sig_at(k), sig_at(s.prev_traded(k))
             evs = [(key, level, key not in before or before[key][0] < level) for key, (level, _) in now.items()
                    if key != "earnings"]
-            vol20, down_days = extra[k]
+            vol20, down_days, vol_ratio = extra[k]
             st = None
             if vol20 is not None and vol20 >= min_lots:
                 f = {"sig": now, "first": {key: first for key, _, first in evs}, "down_days": down_days,
-                     "yoy": latest_yoy(rev, code, t)}
+                     "yoy": latest_yoy(rev, code, t), "vol_ratio": vol_ratio, "t": T.entry_feats(s, s.pos[k])}
                 st = {"names": [name for name, _, cond in STRATEGIES if cond(f)],
                       "open": buy_returns(s, k, days, di, SHZ), "close": close_returns(s, k, ti, days, di, SHZ)}
                 if paths and paths.intersection(st["names"]):
@@ -207,18 +234,6 @@ NOT_TRADED, LIMIT_UP, LIMIT_DOWN, LIMIT_UP_OPEN, BELOW_MA20 = 1, 2, 4, 8, 16
 def limit_pct(day):
     """判斷漲跌停用的漲跌幅門檻 %：2015-06-01 起漲跌幅限制 10%、以前 7%；跳動單位會讓實際漲停略低於上限，所以放寬 0.5"""
     return 9.5 if day >= "2015-06-01" else 6.5
-
-
-def ma20(s):
-    """每個有交易的日子的 20 日均線（還原收盤，依有交易的日子算；不滿 20 天為 None），算一次存在 s 上"""
-    if not hasattr(s, "ma20"):
-        acc, out = [0.0], []
-        for x in s.ac:
-            acc.append(acc[-1] + x)
-        for p in range(len(s.ac)):
-            out.append((acc[p + 1] - acc[p - 19]) / 20 if p >= 19 else None)
-        s.ma20 = out
-    return s.ma20
 
 
 def day_ratio(s, q, prev):
@@ -240,10 +255,10 @@ def price_path(s, ti, days, di, n=None):
     價格從第 0 天的還原收盤起，用參考價逐日串接（配息、分割、減資都不會變成假的漲跌）；
     停牌的日子收盤沿用前一天、開盤為 0、旗標 NOT_TRADED；漲停收盤 LIMIT_UP、跌停收盤 LIMIT_DOWN、
     開盤就漲停 LIMIT_UP_OPEN、收盤低於 20 日均線 BELOW_MA20（均線用還原價）。
-    回傳 (array('f') 收盤, array('f') 開盤, bytes 旗標)"""
+    其他出場旗標見 technical.exit_flags。回傳 (array('f') 收盤, array('f') 開盤, array('I') 旗標)"""
     n = max(SHZ) if n is None else n
-    m = ma20(s)
-    closes, opens, flags = array("f"), array("f"), bytearray()
+    m = T.tech(s)["ma20"]
+    closes, opens, flags = array("f"), array("f"), array("I")
     last, prev = None, None
     for j in range(n + 1):
         if ti + j > di:
@@ -275,11 +290,12 @@ def price_path(s, ti, days, di, n=None):
         p = s.pos[q]
         if m[p] is not None and s.ac[p] < m[p]:
             f |= BELOW_MA20
+        f |= T.exit_flags(s, p)
         closes.append(c)
         opens.append(o)
         flags.append(f)
         last, prev = c, q
-    return closes, opens, bytes(flags)
+    return closes, opens, flags
 
 
 def close_returns(s, k, ti, days, di, hz):
