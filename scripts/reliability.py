@@ -130,11 +130,12 @@ def latest_yoy(rev, code, day):
     return vals[i] if i >= 0 else None
 
 
-def chunk_events(store, cal, i0, i1, end_i, keep=is_common, min_lots=MIN_LOTS):
+def chunk_events(store, cal, i0, i1, end_i, keep=is_common, min_lots=MIN_LOTS, paths=frozenset()):
     """cal[i0]～cal[i1] 每一個交易日、每一檔（keep 篩選代號）產生
     (日期, 代號, 盤勢, (1/5/10 日超額報酬或 None), [(訊號, 等級, 是否新出現), ...], (買進角度 1/5/10 日報酬或 None), 策略)；
     策略：前 20 日均量不到 min_lots 張為 None，否則 {'names': 符合的策略, 'open': 隔天開盤買 5/10/20/60 日報酬,
-    'close': 當天收盤買 5/10/20/60 日報酬}（未扣成本）。
+    'close': 當天收盤買 5/10/20/60 日報酬}（未扣成本）；符合 paths 裡任一個策略時再加上
+    'path'（price_path 的結果，投資組合回測用）與 'feat'（{'yoy': 月營收年增率, 'ret20': 20 日漲幅 %}）。
     資料只載入 cal[i0 − LOOKBACK]～cal[min(end_i, i1 + 60)]，報酬超出 end_i 的是 None（pending）"""
     a, b = max(0, i0 - LOOKBACK), min(end_i, i1 + max(SHZ))
     days = cal[a:b + 1]
@@ -191,7 +192,94 @@ def chunk_events(store, cal, i0, i1, end_i, keep=is_common, min_lots=MIN_LOTS):
                      "yoy": latest_yoy(rev, code, t)}
                 st = {"names": [name for name, _, cond in STRATEGIES if cond(f)],
                       "open": buy_returns(s, k, days, di, SHZ), "close": close_returns(s, k, ti, days, di, SHZ)}
+                if paths and paths.intersection(st["names"]):
+                    p = s.pos[k]
+                    st["path"] = price_path(s, ti, days, di)
+                    st["feat"] = {"yoy": f["yoy"],
+                                  "ret20": round((s.ac[p] / s.ac[p - 20] - 1) * 100, 2) if p >= 20 else None}
             yield t, code, reg[s.market[k]].get(t), xs, evs, buy_returns(s, k, days, di), st
+
+
+# price_path 的旗標
+NOT_TRADED, LIMIT_UP, LIMIT_DOWN, LIMIT_UP_OPEN, BELOW_MA20 = 1, 2, 4, 8, 16
+
+
+def limit_pct(day):
+    """判斷漲跌停用的漲跌幅門檻 %：2015-06-01 起漲跌幅限制 10%、以前 7%；跳動單位會讓實際漲停略低於上限，所以放寬 0.5"""
+    return 9.5 if day >= "2015-06-01" else 6.5
+
+
+def ma20(s):
+    """每個有交易的日子的 20 日均線（還原收盤，依有交易的日子算；不滿 20 天為 None），算一次存在 s 上"""
+    if not hasattr(s, "ma20"):
+        acc, out = [0.0], []
+        for x in s.ac:
+            acc.append(acc[-1] + x)
+        for p in range(len(s.ac)):
+            out.append((acc[p + 1] - acc[p - 19]) / 20 if p >= 19 else None)
+        s.ma20 = out
+    return s.ma20
+
+
+def day_ratio(s, q, prev):
+    """第 q 列收盤相對前一個有收盤的列（prev）的倍數。
+    資料沒有減資、面額變更（分割）的事件，還原價會把它們當成真的漲跌（例如減資停牌後 3.1 變 12.1），
+    所以前後兩列相鄰（中間沒有「有列但沒成交」的日子）、漲跌價差不是 0 時，改用交易所的參考價（收盤 − 漲跌價差）：
+    參考價已經算進除權息、減資、分割。其他情況（冷門股中間有沒成交的日子、歷史資料漲跌價差記成 0）用還原價的比值。
+    回傳 (倍數, 參考價或 None)"""
+    c, chg = s.c[q], s.chg[q]
+    if prev == q - 1 and c and chg and c - chg > 0:
+        return c / (c - chg), c - chg
+    if prev is not None and s.adj[prev]:
+        return s.adj[q] / s.adj[prev], None
+    return 1.0, None
+
+
+def price_path(s, ti, days, di, n=None):
+    """從 days[ti]（第 0 天）起每個交易日的 (收盤, 開盤, 旗標)，最多到第 n 天（預設 60）或資料最後一天。
+    價格從第 0 天的還原收盤起，用參考價逐日串接（配息、分割、減資都不會變成假的漲跌）；
+    停牌的日子收盤沿用前一天、開盤為 0、旗標 NOT_TRADED；漲停收盤 LIMIT_UP、跌停收盤 LIMIT_DOWN、
+    開盤就漲停 LIMIT_UP_OPEN、收盤低於 20 日均線 BELOW_MA20（均線用還原價）。
+    回傳 (array('f') 收盤, array('f') 開盤, bytes 旗標)"""
+    n = max(SHZ) if n is None else n
+    m = ma20(s)
+    closes, opens, flags = array("f"), array("f"), bytearray()
+    last, prev = None, None
+    for j in range(n + 1):
+        if ti + j > di:
+            break
+        day = days[ti + j]
+        q = s.at.get(day)
+        if q is None or s.adj[q] is None:
+            closes.append(last or 0.0)
+            opens.append(0.0)
+            flags.append(NOT_TRADED)
+            continue
+        f, lim = 0, limit_pct(day)
+        if last is None:
+            c, ref = s.adj[q], None
+        else:
+            ratio, ref = day_ratio(s, q, prev)
+            c = last * ratio
+        pct = s.pct[q]
+        if pct is not None and pct >= lim:
+            f |= LIMIT_UP
+        if pct is not None and pct <= -lim:
+            f |= LIMIT_DOWN
+        o = 0.0
+        if s.o[q] and s.c[q]:
+            o = s.o[q] * c / s.c[q]
+            ref = ref or (s.c[q] - s.chg[q] if s.chg[q] is not None else None)
+            if ref and (s.o[q] / ref - 1) * 100 >= lim:
+                f |= LIMIT_UP_OPEN
+        p = s.pos[q]
+        if m[p] is not None and s.ac[p] < m[p]:
+            f |= BELOW_MA20
+        closes.append(c)
+        opens.append(o)
+        flags.append(f)
+        last, prev = c, q
+    return closes, opens, bytes(flags)
 
 
 def close_returns(s, k, ti, days, di, hz):
