@@ -356,6 +356,35 @@ SUMMARY = ROOT / "site" / "data" / "summary"
 
 
 @unittest.skipUnless(SUMMARY.is_dir() and any(SUMMARY.glob("*.json")), "沒有 site/data/summary（本機先跑 report.py）")
+class HolidayFiles(unittest.TestCase):
+    """休市表每年一個檔：今年的不會因為明年的公布而消失"""
+    HEADER = ["Name", "Date", "Weekday", "Description"]
+
+    def test_reads_every_year_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root / "holiday_schedule" / "2026.csv", self.HEADER,
+                  [["行憲紀念日", "1151225", "五", "依規定放假1日。"], ["最後交易日", "1151231", "四", "最後交易日。"]])
+            write(root / "holiday_schedule" / "2027.csv", self.HEADER,
+                  [["國曆新年開始交易日", "1160104", "一", "國曆新年開始交易。"], ["中華民國開國紀念日", "1160101", "五", "依規定放假1日。"]])
+            days, years, unknown = signals.holidays(signals.Store(root))
+            self.assertEqual(days, {"2026-12-25", "2027-01-01"})
+            self.assertEqual(years, {"2026", "2027"})
+            self.assertEqual(unknown, [])
+
+    def test_fetch_groups_rows_by_year(self):
+        try:
+            import fetch
+        except ImportError as e:   # fetch.py 需要 requests；排程任務的環境可能沒有
+            self.skipTest(str(e))
+        rows = [{"Name": "行憲紀念日", "Date": "1151225", "Description": "依規定放假1日。"},
+                {"Name": "中華民國開國紀念日", "Date": "1160101", "Description": "依規定放假1日。"},
+                {"Name": "說明", "Date": "", "Description": "前一列的補充"}]
+        groups = fetch.group_by_year(rows)
+        self.assertEqual({y: [r["Name"] for r in g] for y, g in groups.items()},
+                         {"2026": ["行憲紀念日"], "2027": ["中華民國開國紀念日", "說明"]})
+
+
 class MatchesWebsite(unittest.TestCase):
     """跟網站摘要逐檔對數字（全部個股，不挑代號）"""
 

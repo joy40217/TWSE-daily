@@ -858,7 +858,8 @@ DATASETS = {
     "sbl_short":        {"by_day": sbl_short},        # 借券賣出餘額（晚上才公布，多半隔天補上）
     # 月營收：OpenAPI 只有最新一個月，月初公司陸續申報，內容有變就覆寫；歷史月份由 backfill.py 從公開資訊觀測站補
     "monthly_revenue":  {"url": OPENAPI + "/opendata/t187ap05_L", "mode": "monthly", "history": monthly_revenue_history},
-    "holiday_schedule": {"url": OPENAPI + "/holidaySchedule/holidaySchedule", "mode": "snapshot"},  # 休市日程
+    # 休市日程：OpenAPI 只給最新公布的那一年（年底就換成明年），依年份分檔保存，舊的年份不會被蓋掉
+    "holiday_schedule": {"url": OPENAPI + "/holidaySchedule/holidaySchedule", "mode": "yearly"},
     # 季報、集保不是證交所的網站，連不上時只顯示警告、不算失敗，下次執行再試
     "income_statement": {"by_quarter": income_statement, "optional": True},   # 季報綜合損益表（當年累計）
     "balance_sheet":    {"by_quarter": balance_sheet, "optional": True},      # 季報資產負債表（季底餘額）
@@ -887,6 +888,19 @@ def recent_trading_days():
     """最近 LOOKBACK 個交易日（以已存的加權指數檔案為準）"""
     days = sorted(p.stem for p in (DATA_DIR / "taiex").glob("*/*.csv"))
     return days[-LOOKBACK:]
+
+
+def group_by_year(rows, col="Date"):
+    """依民國日期（1160101）的年份分組 -> {'2027': [...]}；日期看不懂的列歸到前一列的年份（說明列通常緊跟在日期列後面）"""
+    groups, year = defaultdict(list), None
+    for r in rows:
+        raw = str(r.get(col, "")).strip()
+        if len(raw) == 7 and raw.isdigit():
+            year = str(int(raw[:3]) + 1911)
+        if year is None:
+            raise RuntimeError(f"第一列的日期看不懂：{raw!r}")
+        groups[year].append(r)
+    return dict(groups)
 
 
 def same_rows(out: Path, rows, ignore=None) -> bool:
@@ -933,6 +947,15 @@ def fetch_openapi(name, cfg):
         out = DATA_DIR / name / f"{name}.csv"
         write_csv(out, rows, overwrite=True)
         print(f"  已更新 {out.relative_to(DATA_DIR)}（{len(rows)} 筆）")
+        return
+    if cfg["mode"] == "yearly":
+        for year, group in sorted(group_by_year(rows).items()):
+            out = DATA_DIR / name / f"{year}.csv"
+            if out.exists() and same_rows(out, group):
+                print(f"  {year} 內容沒有變")
+            else:
+                write_csv(out, group, overwrite=True)
+                print(f"  已更新 {out.relative_to(DATA_DIR)}（{len(group)} 筆）")
         return
     if cfg["mode"] == "daily":
         groups = group_rows(rows, DAY_KEYS, parse_date, None)

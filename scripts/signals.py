@@ -37,7 +37,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_db  # noqa: E402
-from stock_data import first, lots, roc_date, streak  # noqa: E402
+from stock_data import first, lots, roc_date  # noqa: E402
 
 num = build_db.num
 WINDOW = 300            # 只載入 --date 往前 300 個交易日
@@ -114,10 +114,10 @@ def parse(text, code_col, codes=None):
         if row and len(row) > ki:
             out.setdefault(row[ki].strip(), []).append(dict(zip(header, row)))
 
-    if codes is None:
-        for line in text[nl + 1:].splitlines():
-            if line.strip():
-                add(line)
+    if codes is None:   # 整份解析：一次交給 csv.reader 比逐行快
+        for row in csv.reader(text[nl + 1:].splitlines()):
+            if len(row) > ki and any(x.strip() for x in row):
+                out.setdefault(row[ki].strip(), []).append(dict(zip(header, row)))
         return out
     for code in codes:
         needle = ("\n" if ki == 0 else ",") + code + ","
@@ -149,11 +149,11 @@ def calendar(store):
 
 def holidays(store):
     """休市表 -> (休市日集合, 有資料的年份, 判斷不出來的列)。「開始交易日」「最後交易日」這類說明列不是休市日"""
-    p = store.root / "holiday_schedule" / "holiday_schedule.csv"
-    if not p.exists():
+    files = sorted((store.root / "holiday_schedule").glob("*.csv"))   # 每年一個檔（2026.csv、2027.csv…）
+    if not files:
         return set(), set(), ["沒有 holiday_schedule"]
     days, years, unknown = set(), set(), []
-    for r in csv.DictReader(p.read_text(encoding="utf-8-sig").splitlines()):
+    for r in (r for p in files for r in csv.DictReader(p.read_text(encoding="utf-8-sig").splitlines())):
         raw = (r.get("Date") or "").strip()
         if len(raw) != 7 or not raw.isdigit():
             unknown.append(raw)
@@ -379,8 +379,8 @@ def snapshot(s, k, ctx):
     m["up_days"], m["down_days"] = run(s, p, lambda x: x > 0), run(s, p, lambda x: x < 0)
     m["ret_5d"] = (ac[p] / ac[p - 5] - 1) * 100 if p >= 5 else None
 
-    fi, tr, dl = s.fi[:k + 1], s.tr[:k + 1], s.dl[:k + 1]
-    m["streak"] = {"foreign": streak(fi), "trust": streak(tr), "dealer": streak(dl)}
+    fi, tr, dl = s.fi, s.tr, s.dl   # 只看到第 k 天（含），下面都從 k 往回算
+    m["streak"] = {"foreign": streak_to(fi, k), "trust": streak_to(tr, k), "dealer": streak_to(dl, k)}
     j = next((i for i in range(k, -1, -1) if fi[i] is not None), -1)
     for n in (5, 20):   # 算法同 summary：最後一個有法人資料的日子往前 n 筆
         sums = {key: sum(v for v in src[max(0, j - n + 1):j + 1] if v is not None) if j >= 0 else None
@@ -406,6 +406,20 @@ def snapshot(s, k, ctx):
     m["disposition"] = {"period": f"{disp[-1][0]}～{disp[-1][1]}", "measure": disp[-1][2]} if disp else None
     m["ex_upcoming"] = [x for x in ctx["ex_dates"].get(s.code, []) if x[0] > day]
     return m
+
+
+def streak_to(values, k):
+    """等於 stock_data.streak(values[:k + 1])，但不複製串列（回測每檔每天都要算，複製很慢）"""
+    j = k
+    while j >= 0 and values[j] is None:
+        j -= 1
+    if j < 0 or not values[j]:
+        return 0
+    sign = 1 if values[j] > 0 else -1
+    n = 0
+    while j >= 0 and values[j] is not None and values[j] * sign > 0:
+        n, j = n + 1, j - 1
+    return n * sign
 
 
 def run(s, p, cond):
