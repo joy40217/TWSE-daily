@@ -36,30 +36,36 @@ def num(v):
         return None
 
 
+def header(f):
+    """CSV 的欄位名稱（只讀第一行）"""
+    with f.open(encoding="utf-8-sig", newline="") as fh:
+        return next(csv.reader(fh), [])
+
+
 def load_tables(con):
+    """每個資料集一張表。先只讀每個檔案的第一行湊出所有欄位（各年份欄位可能不同），
+    再一個檔案一個檔案邊讀邊寫入，記憶體只放得下一個檔案就夠（以前整個資料集先全部讀進來，最多要 4 GB）"""
     for ds in sorted(p for p in DATA_DIR.iterdir() if p.is_dir()):
         files = sorted(ds.rglob("*.csv"))
         if not files:
             continue
-        rows, cols = [], {}
+        cols = {}
         for f in files:
-            with f.open(encoding="utf-8-sig", newline="") as fh:
-                reader = csv.DictReader(fh)
-                cols.update(dict.fromkeys(reader.fieldnames or []))
-                for r in reader:
-                    r["_key"] = f.stem
-                    rows.append(r)
+            cols.update(dict.fromkeys(header(f)))
         cols["_key"] = None
         cols = list(cols)
         if cols == ["_key"]:
             continue
         con.execute(f"CREATE TABLE {q(ds.name)} ({', '.join(q(c) + ' TEXT' for c in cols)})")
-        con.executemany(
-            f"INSERT INTO {q(ds.name)} VALUES ({', '.join('?' * len(cols))})",
-            ([r.get(c) for c in cols] for r in rows),
-        )
+        sql = f"INSERT INTO {q(ds.name)} VALUES ({', '.join('?' * len(cols))})"
+        total = 0
+        for f in files:
+            with f.open(encoding="utf-8-sig", newline="") as fh:
+                rows = [[r.get(c) for c in cols[:-1]] + [f.stem] for r in csv.DictReader(fh)]
+            con.executemany(sql, rows)
+            total += len(rows)
         con.execute(f"CREATE INDEX {q('idx_' + ds.name)} ON {q(ds.name)} (_key)")
-        print(f"{ds.name}: {len(files)} 個檔案，{len(rows)} 筆")
+        print(f"{ds.name}: {len(files)} 個檔案，{total} 筆")
 
 
 def columns(con, table):
