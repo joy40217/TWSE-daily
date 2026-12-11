@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>策略選股</title>
+  <meta name="description" content="照回測規則模擬持有的每日策略選股名單：明天開盤要買、今天出場、持有中的股票">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect x='6' y='10' width='6' height='14' fill='%23e5484d'/><rect x='8.5' y='5' width='1' height='24' fill='%23e5484d'/><rect x='20' y='8' width='6' height='10' fill='%2330a46c'/><rect x='22.5' y='4' width='1' height='18' fill='%2330a46c'/></svg>">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="wrap top-inner">
+      <div>
+        <h1>策略選股</h1>
+        <p class="sub" id="subtitle">載入中…</p>
+      </div>
+      <input id="search" class="search" type="search" placeholder="查個股：代號或名稱" aria-label="查個股" autocomplete="off">
+      <nav class="links">
+        <a href="index.html" id="back">← 收盤報告</a>
+      </nav>
+      <nav class="picker" aria-label="選擇日期">
+        <button id="prev" type="button" aria-label="前一個交易日">‹</button>
+        <select id="date" aria-label="交易日"></select>
+        <button id="next" type="button" aria-label="下一個交易日">›</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="panel" id="screener"></section>
+  </main>
+
+  <footer class="wrap foot">
+    資料來源：臺灣證券交易所、證券櫃檯買賣中心、公開資訊觀測站。名單由 scripts/screener.py 每天收盤後照回測規則產生，含上市、上櫃股票；
+    是模擬持股，不是任何人的實際持股。本頁僅為資料整理，不構成任何投資建議。
+  </footer>
+
+  <script src="common.js"></script>
+  <script src="screener.js"></script>
+</body>
+</html>

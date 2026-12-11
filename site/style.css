@@ -223,3 +223,8 @@ td.flags .badge { display: inline-block; margin: 1px 0; }
   .search { max-width: none; margin-left: 0; }
   .picker select { flex: 1; min-width: 0; }
 }
+
+/* 收盤報告的策略選股摘要：買賣名單可能很長，允許換行 */
+.panel-head .go { margin-left: auto; color: var(--accent); text-decoration: none; font-size: 14px; white-space: nowrap; }
+.panel-head .go:hover { text-decoration: underline; }
+.screener-summary td.list { white-space: normal; min-width: 220px; line-height: 1.7; }

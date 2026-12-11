@@ -182,6 +182,16 @@ class Screen(unittest.TestCase):
         self.assertEqual(SC.main(["--data", str(self.root), "--out", str(out), "--date", DAYS[-1], "--start", START]), 0)
         res = json.loads((out / DAYS[-1][:4] / f"{DAYS[-1]}.json").read_text(encoding="utf-8"))
         self.assertEqual(res["date"], DAYS[-1])
+        self.assertEqual(json.loads((out / "dates.json").read_text(encoding="utf-8")), [DAYS[-1]])
+
+    def test_write_dates(self):
+        out = self.root / "d"
+        for d in ("2026-12-10", "2025-01-02", "2026-12-09"):
+            (out / d[:4]).mkdir(parents=True, exist_ok=True)
+            (out / d[:4] / f"{d}.json").write_text("{}", encoding="utf-8")
+        (out / "2026" / "notes.json").write_text("{}", encoding="utf-8")   # 不是日期的檔案不算
+        self.assertEqual(SC.write_dates(out), ["2025-01-02", "2026-12-09", "2026-12-10"])
+        self.assertEqual(json.loads((out / "dates.json").read_text(encoding="utf-8")), ["2025-01-02", "2026-12-09", "2026-12-10"])
 
     def test_unknown_day(self):
         with self.assertRaises(SystemExit):

@@ -285,6 +285,18 @@ def write(res, out_dir=OUT_DIR):
     return p, True
 
 
+def write_dates(out_dir=OUT_DIR):
+    """dates.json：有名單的日期（由舊到新），策略選股頁的日期選單用；沒變就不寫 -> 日期清單"""
+    out = Path(out_dir)
+    dates = sorted(f.stem for f in out.glob("[0-9][0-9][0-9][0-9]/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].json"))
+    p = out / "dates.json"
+    text = json.dumps(dates, separators=(",", ":"))
+    if not p.exists() or p.read_text(encoding="utf-8") != text:
+        out.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    return dates
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="策略選股：照回測規則模擬持有，列出每天要進場、出場的股票")
     ap.add_argument("--date", help="哪一天（預設最新交易日）")
@@ -297,6 +309,7 @@ def main(argv=None):
     t0 = time.perf_counter()
     res = screen(S.Store(Path(args.data)), args.date, args.min_lots, args.start, args.workers)
     p, wrote = write(res, args.out)
+    write_dates(args.out)
     print(f"{res['date']} " + "、".join(f"{x['title']} 買 {len(x['buys'])} 賣 {len(x['sells'])} 持有 {len(x['holdings'])}"
                                         for x in res["strategies"]) +
           f" -> {p}{'' if wrote else '（內容沒變，不重寫）'} {time.perf_counter() - t0:.0f}s")
