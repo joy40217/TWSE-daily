@@ -1,7 +1,9 @@
 """把 data/ 底下所有 CSV 匯入 SQLite，並計算還原權息日 K（在本機執行，不進 git）
 
-用法：python scripts/build_db.py  ->  產生 twse.db
+用法：python scripts/build_db.py [--full]  ->  產生或更新 twse.db
 
+twse.db 已經存在時只匯入新增、修改的檔案（記錄在 _build_files：每個檔案的大小、修改時間、sha1、欄位），
+stock_day_adj 用到的表有變動才整張重算；沒有資料庫、build_db.py 改過、上次更新沒完成或加 --full 時全部重建。
 原始資料表：每個資料集一張，欄位一律存文字（避免 0050 變成 50），多一欄 _key（日期或年月）。
 stock_day_adj：整理好的上市（stock_day_all）、上櫃（tpex_stock_day_all）日 K，價格已轉數字，並附還原權息後的開高低收：
     date, code, name, open, high, low, close, volume, value, transactions,
@@ -14,7 +16,11 @@ stock_day_adj：整理好的上市（stock_day_all）、上櫃（tpex_stock_day_
 """
 import bisect
 import csv
+import hashlib
+import io
+import json
 import sqlite3
+import time
 from collections import defaultdict
 from itertools import groupby
 from pathlib import Path
@@ -42,30 +48,71 @@ def header(f):
         return next(csv.reader(fh), [])
 
 
-def load_tables(con):
-    """每個資料集一張表。先只讀每個檔案的第一行湊出所有欄位（各年份欄位可能不同），
-    再一個檔案一個檔案邊讀邊寫入，記憶體只放得下一個檔案就夠（以前整個資料集先全部讀進來，最多要 4 GB）"""
+def datasets():
+    """{資料集名稱: 依路徑排序的 CSV 檔案}（沒有 CSV 的資料夾不算）"""
+    out = {}
     for ds in sorted(p for p in DATA_DIR.iterdir() if p.is_dir()):
         files = sorted(ds.rglob("*.csv"))
-        if not files:
-            continue
-        cols = {}
-        for f in files:
-            cols.update(dict.fromkeys(header(f)))
-        cols["_key"] = None
-        cols = list(cols)
-        if cols == ["_key"]:
-            continue
-        con.execute(f"CREATE TABLE {q(ds.name)} ({', '.join(q(c) + ' TEXT' for c in cols)})")
-        sql = f"INSERT INTO {q(ds.name)} VALUES ({', '.join('?' * len(cols))})"
-        total = 0
-        for f in files:
-            with f.open(encoding="utf-8-sig", newline="") as fh:
-                rows = [[r.get(c) for c in cols[:-1]] + [f.stem] for r in csv.DictReader(fh)]
-            con.executemany(sql, rows)
-            total += len(rows)
-        con.execute(f"CREATE INDEX {q('idx_' + ds.name)} ON {q(ds.name)} (_key)")
-        print(f"{ds.name}: {len(files)} 個檔案，{total} 筆")
+        if files:
+            out[ds.name] = files
+    return out
+
+
+def table_columns(headers):
+    """依檔案順序的各檔欄位 -> 資料表欄位：所有欄位依第一次出現的順序（各年份欄位可能不同），最後加 _key；
+    全部都沒有欄位時回傳 None（不建表）"""
+    cols = {}
+    for h in headers:
+        cols.update(dict.fromkeys(h))
+    return list(cols) + ["_key"] if cols else None
+
+
+def rel(f):
+    """檔案在 data/ 底下的路徑（用 / 分隔，記錄在資料庫裡）"""
+    return f.relative_to(DATA_DIR).as_posix()
+
+
+def insert_file(con, table, cols, f):
+    """讀一個 CSV 寫進資料表，_key 是檔名（日期或年月）；檔案只讀一次，順便算內容雜湊。回傳 (筆數, sha1)"""
+    data = f.read_bytes()
+    with io.StringIO(data.decode("utf-8-sig"), newline="") as fh:
+        rows = [[r.get(c) for c in cols[:-1]] + [f.stem] for r in csv.DictReader(fh)]
+    con.executemany(f"INSERT INTO {q(table)} VALUES ({', '.join('?' * len(cols))})", rows)
+    return len(rows), hashlib.sha1(data).hexdigest()
+
+
+def sha_file(f):
+    return hashlib.sha1(f.read_bytes()).hexdigest()
+
+
+def record(f, ds, sha1, hdr):
+    """匯入紀錄的一列：路徑、資料集、大小、修改時間、sha1、欄位（下次只匯入新增、修改的檔案）"""
+    st = f.stat()
+    return rel(f), ds, st.st_size, st.st_mtime_ns, sha1, json.dumps(hdr, ensure_ascii=False)
+
+
+def save_records(con, rows):
+    """一次寫入一批匯入紀錄（一筆一筆寫的話，紀錄散在整個資料庫裡，之後更新很慢）"""
+    con.executemany(f"INSERT OR REPLACE INTO {FILES} VALUES (?, ?, ?, ?, ?, ?)", rows)
+
+
+def load_tables(con, sets):
+    """每個資料集一張表。先只讀每個檔案的第一行湊出所有欄位，
+    再一個檔案一個檔案邊讀邊寫入，記憶體只放得下一個檔案就夠（以前整個資料集先全部讀進來，最多要 4 GB）"""
+    for ds, files in sets.items():
+        headers = [header(f) for f in files]
+        cols = table_columns(headers)
+        if cols:
+            con.execute(f"CREATE TABLE {q(ds)} ({', '.join(q(c) + ' TEXT' for c in cols)})")
+        total, recs = 0, []
+        for f, h in zip(files, headers):
+            n, sha1 = insert_file(con, ds, cols, f) if cols else (0, sha_file(f))
+            recs.append(record(f, ds, sha1, h))
+            total += n
+        save_records(con, recs)
+        if cols:
+            con.execute(f"CREATE INDEX {q('idx_' + ds)} ON {q(ds)} (_key)")
+            print(f"{ds}: {len(files)} 個檔案，{total} 筆")
 
 
 def columns(con, table):
@@ -175,6 +222,7 @@ MARKETS = (("stock_day_all", "上市"), ("tpex_stock_day_all", "上櫃"))
 
 
 def build_adjusted(con):
+    t0 = time.perf_counter()
     tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "stock_day_all" not in tables:
         return
@@ -203,19 +251,168 @@ def build_adjusted(con):
         con.executemany(f"INSERT INTO stock_day_adj VALUES ({','.join('?' * 16)})", out)
         total += len(out)
     con.execute("CREATE INDEX idx_adj ON stock_day_adj (code, date)")
-    print(f"stock_day_adj: {total} 筆，{len(events)} 檔有除權息紀錄，另從參考價推導 {derived} 次減資、分割")
+    print(f"stock_day_adj: {total} 筆，{len(events)} 檔有除權息紀錄，另從參考價推導 {derived} 次減資、分割"
+          f"（{time.perf_counter() - t0:.0f} 秒）")
 
 
-def main():
-    if DB.exists():
-        DB.unlink()
+FILES = "_build_files"   # 匯入過的檔案：路徑、資料集、大小、修改時間、sha1、欄位
+INFO = "_build_info"     # version：build_db.py 的雜湊；state：ok（完成）/ updating（更新到一半）
+ADJ_SOURCES = {"stock_day_all", "tpex_stock_day_all", "ex_rights", "tpex_ex_rights"}   # stock_day_adj 用到的表
+
+
+def version():
+    """build_db.py 內容的雜湊：程式改過（匯入方式可能變了）就全部重建"""
+    return hashlib.sha1(Path(__file__).read_bytes()).hexdigest()
+
+
+def tables(con):
+    return {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def set_info(con, **kv):
+    con.executemany(f"INSERT OR REPLACE INTO {INFO} VALUES (?, ?)", kv.items())
+
+
+def why_rebuild(con):
+    """資料庫不能增量更新的原因（可以就回傳 None）"""
+    try:
+        if not {FILES, INFO} <= tables(con):
+            return "沒有匯入紀錄"
+        meta = dict(con.execute(f"SELECT key, value FROM {INFO}"))
+    except sqlite3.DatabaseError as e:
+        return f"資料庫讀不了（{e}）"
+    if meta.get("version") != version():
+        return "build_db.py 改過"
+    if meta.get("state") != "ok":
+        return "上次更新沒有完成"
+    return None
+
+
+def diff(con, sets):
+    """比對資料夾和上次匯入的紀錄 -> (各資料集要做的事, 內容沒變、只有修改時間變了的檔案)。
+    大小、修改時間都跟紀錄相同就當作沒變；不同時再比對 sha1（git checkout 會改修改時間）。
+    要做的事：("append", 要刪掉的 _key, 要刪掉紀錄的路徑, 要匯入的檔案)：新增、修改的檔案都排在最後面，
+    刪掉舊列再接著寫入，列的順序跟全部重建一樣；
+    ("rebuild", 原因)：欄位變了、改到前面的檔案、檔名重複，或是新增、刪掉整個資料集，整張表重建"""
+    old = defaultdict(dict)
+    for p, ds, size, mtime, sha1, h in con.execute(f"SELECT path, ds, size, mtime_ns, sha1, header FROM {FILES}"):
+        old[ds][p] = (size, mtime, sha1, h)
+    have = tables(con)
+    actions, touched = {}, []
+    parsed = {}   # 同一個資料集的檔案欄位幾乎都一樣，相同的字串只解析一次
+
+    def load(h):
+        if h not in parsed:
+            parsed[h] = json.loads(h)
+        return parsed[h]
+
+    for ds in sorted(set(sets) | set(old)):
+        files, prev = sets.get(ds, []), old.get(ds, {})
+        headers, changed, same = [], [], []
+        for i, f in enumerate(files):
+            o, st = prev.get(rel(f)), f.stat()
+            if o and (o[0], o[1]) == (st.st_size, st.st_mtime_ns):
+                headers.append(load(o[3]))
+                same.append(i)
+                continue
+            sha1 = sha_file(f) if o else None
+            if o and o[2] == sha1:
+                headers.append(load(o[3]))
+                same.append(i)
+                touched.append((f, ds, sha1, headers[-1]))
+                continue
+            headers.append(header(f))
+            changed.append(i)
+        paths = {rel(f) for f in files}
+        removed = [p for p in prev if p not in paths]
+        if not changed and not removed:
+            continue
+        stems = [f.stem for f in files]
+        dels = sorted({Path(p).stem for p in removed} | {files[i].stem for i in changed if rel(files[i]) in prev})
+        if table_columns(headers) != (columns(con, ds) if ds in have else None):
+            actions[ds] = ("rebuild", "欄位不同")
+        elif len(set(stems)) != len(stems) or set(dels) & {stems[i] for i in same}:
+            actions[ds] = ("rebuild", "檔名重複")
+        elif changed and same and changed[0] < same[-1]:
+            actions[ds] = ("rebuild", f"{rel(files[changed[0]])} 不是最後面的檔案")
+        else:
+            actions[ds] = ("append", dels, removed, [files[i] for i in changed])
+    return actions, touched
+
+
+def update(con, sets):
+    """只匯入新增、修改的檔案；stock_day_adj 用到的表有變動才整張重算。回傳是否有變動"""
+    actions, touched = diff(con, sets)
+    if not actions and not touched:
+        print("沒有新的資料")
+        return False
+    set_info(con, state="updating")   # 更新到一半中斷的話，下次會全部重建
+    con.commit()
+    have = tables(con)
+    for ds, a in actions.items():
+        if a[0] == "rebuild":
+            print(f"{ds}：{a[1]}，整張表重建")
+            con.execute(f"DROP TABLE IF EXISTS {q(ds)}")
+            con.execute(f"DELETE FROM {FILES} WHERE ds = ?", (ds,))
+            if ds in sets:
+                load_tables(con, {ds: sets[ds]})
+            continue
+        _, dels, removed, adds = a
+        cols = columns(con, ds) if ds in have else None
+        if cols:
+            con.executemany(f"DELETE FROM {q(ds)} WHERE _key = ?", [(k,) for k in dels])
+        con.executemany(f"DELETE FROM {FILES} WHERE path = ?", [(p,) for p in removed])
+        total, recs = 0, []
+        for f in adds:
+            n, sha1 = insert_file(con, ds, cols, f) if cols else (0, sha_file(f))
+            recs.append(record(f, ds, sha1, header(f)))
+            total += n
+        save_records(con, recs)
+        print(f"{ds}：匯入 {len(adds)} 個檔案 {total} 筆" + (f"，刪掉 {len(removed)} 個檔案的資料" if removed else ""))
+    save_records(con, [record(f, ds, sha1, hdr) for f, ds, sha1, hdr in touched])
+    if ADJ_SOURCES & set(actions):
+        con.execute("DROP TABLE IF EXISTS stock_day_adj")
+        build_adjusted(con)
+    set_info(con, state="ok")
+    con.commit()
+    return True
+
+
+def rebuild(sets):
+    """刪掉舊的資料庫（連同上次中斷留下的 journal），全部重新匯入"""
+    for p in (DB, DB.with_name(DB.name + "-journal"), DB.with_name(DB.name + "-wal"), DB.with_name(DB.name + "-shm")):
+        p.unlink(missing_ok=True)
     con = sqlite3.connect(DB)
-    load_tables(con)
+    con.execute(f"CREATE TABLE {FILES} (path TEXT PRIMARY KEY, ds TEXT, size INTEGER, mtime_ns INTEGER, sha1 TEXT, header TEXT)")
+    con.execute(f"CREATE TABLE {INFO} (key TEXT PRIMARY KEY, value TEXT)")
+    load_tables(con, sets)
     build_adjusted(con)
+    set_info(con, version=version(), state="ok")
     con.commit()
     con.close()
-    print(f"完成：{DB}")
+
+
+def main(full=False):
+    """資料庫已經存在就只匯入新增、修改的檔案；不存在、build_db.py 改過、上次沒完成或 full=True 時全部重建"""
+    t0 = time.perf_counter()
+    sets = datasets()
+    if DB.exists() and not full:
+        con = sqlite3.connect(DB)
+        try:
+            reason = why_rebuild(con)
+            if reason is None:
+                update(con, sets)
+                print(f"完成（增量更新，{time.perf_counter() - t0:.0f} 秒）：{DB}")
+                return
+        finally:
+            con.close()
+        print(f"全部重建：{reason}")
+    rebuild(sets)
+    print(f"完成（全部重建，{time.perf_counter() - t0:.0f} 秒）：{DB}")
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+    ap = argparse.ArgumentParser(description="把 data/ 底下的 CSV 匯入 twse.db（預設只匯入新增、修改的檔案）")
+    ap.add_argument("--full", action="store_true", help="刪掉舊的資料庫，全部重建")
+    main(ap.parse_args().full)

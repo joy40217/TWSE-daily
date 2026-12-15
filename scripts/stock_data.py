@@ -565,7 +565,13 @@ def build(con, have):
             if t in have:
                 cover = [c for c in COVER[table][1] if c in columns_of(con, t)] if table in COVER else []
                 fields = ", ".join('"' + c + '"' for c in [col] + (["_key"] + cover if cover else []))
-                con.execute(f'CREATE INDEX IF NOT EXISTS "idx_{t}_code" ON "{t}" ({fields})')
+                # 資料庫是增量更新、會留著上次的索引：定義改過才砍掉重建，沒改就直接沿用
+                sql = f'CREATE INDEX "idx_{t}_code" ON "{t}" ({fields})'
+                old = con.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (f"idx_{t}_code",)).fetchone()
+                if old and old[0] != sql:
+                    con.execute(f'DROP INDEX "idx_{t}_code"')
+                if old is None or old[0] != sql:
+                    con.execute(sql)
     for folder in (OUT_DIR, SUMMARY_DIR, INDUSTRY_DIR):
         folder.mkdir(parents=True, exist_ok=True)
         for old in folder.glob("*.json"):

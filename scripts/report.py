@@ -7,7 +7,7 @@
                                               在 GitHub Actions 輸出 stale=true / false
 
 產生報告資料時：
-  1. 執行 build_db.py 建立 twse.db（含還原權息日 K）
+  1. 執行 build_db.py 建立 twse.db（含還原權息日 K；已經有資料庫就只匯入新增、修改的檔案）
   2. 為還沒有報告、當時資料不齊（融資融券、三大法人等晚公布），或最近 REFRESH_DAYS 個交易日
      產生 site/data/days/<年>/<日期>.json（會 commit 進 repo）
   3. 重新產生 site/data/index.json（每個交易日的大盤摘要，給網頁圖表用；每次重建，不進 git）
