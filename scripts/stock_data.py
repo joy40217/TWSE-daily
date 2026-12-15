@@ -1,6 +1,7 @@
 """產生個股頁面的資料：site/data/stocks/<代號>.json 與 site/data/stocks.json（個股清單）
 
 由 report.py 在產生報告時呼叫，每次全部重建、不進 git（GitHub Actions 發布網頁時才產生）。
+依 CPU 數開多個程序平行產生，環境變數 STOCK_DATA_WORKERS 可以設更少（見 worker_count()）。
 
 上市、上櫃股票都有：每個資料集把上市的與對應的上櫃資料集（tpex_ 開頭，欄位相同）合在一起，
 上櫃轉上市的股票會有完整歷史。market 是最後交易日所在的市場（上市 / 上櫃）。
@@ -34,8 +35,11 @@
 import datetime as dt
 import json
 import math
+import multiprocessing as mp
+import os
 import sqlite3
-from itertools import groupby
+from collections import namedtuple
+from pathlib import Path
 
 import build_db
 
@@ -554,8 +558,66 @@ def peer_row(data, brief, adj):
             margin(2), margin(4), (brief.get("revenue") or {}).get("yoy"), rev12]
 
 
-def build(con, have):
-    """產生全部個股 JSON 與個股清單，回傳產生的檔數"""
+MAX_WORKERS = 8   # 預設最多幾個程序（再多也快不了多少，見 README）
+
+
+def worker_count():
+    """產生個股資料用幾個程序：這個程序能用的 CPU 數，最多 MAX_WORKERS；
+    環境變數 STOCK_DATA_WORKERS 可以設更少（例如記憶體小的 NAS），設 1 就不另外開程序"""
+    if hasattr(os, "process_cpu_count"):   # Python 3.13+
+        cpus = os.process_cpu_count()
+    elif hasattr(os, "sched_getaffinity"):   # Linux：只算這個程序能用的 CPU（容器、taskset）
+        cpus = len(os.sched_getaffinity(0))
+    else:
+        cpus = os.cpu_count()
+    n = min(cpus or 1, MAX_WORKERS)
+    env = os.environ.get("STOCK_DATA_WORKERS", "").strip()
+    if env:
+        try:
+            n = min(n, max(1, int(env)))
+        except ValueError:
+            raise SystemExit(f"環境變數 STOCK_DATA_WORKERS 要是正整數：{env!r}")
+    return n
+
+
+# 產生每一檔都要用到、只算一次的資料（子程序開始時收到一份）
+Context = namedtuple("Context", "have latest dt_days index forecast generated_at out_dir summary_dir")
+
+
+def stock_files(con, ctx, code):
+    """產生一檔的個股 JSON 與摘要，回傳 (個股清單的一列, (產業, 同業比較的一列) 或 None)"""
+    sql = ("SELECT date, name, open, high, low, close, volume, value, adj_close, market "
+           "FROM stock_day_adj WHERE code = ? ORDER BY date")
+    days = con.execute(sql, (code,)).fetchall()
+    data = stock_json(con, ctx.have, code, days, ctx.dt_days)
+    (ctx.out_dir / f"{code}.json").write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                                              encoding="utf-8")
+    adj = [x[8] for x in days]
+    brief = summary(con, ctx.have, data, adj, ctx.latest, ctx.forecast, ctx.generated_at, ctx.index[data["market"]])
+    (ctx.summary_dir / f"{code}.json").write_text(json.dumps(brief, ensure_ascii=False, separators=(",", ":")),
+                                                  encoding="utf-8")
+    # 個股清單：代號、名稱、產業、最後交易日是否為最新交易日（已下市的股票仍可查歷史）、市場
+    item = [code, data["name"], data.get("industry", ""), days[-1][0] == ctx.latest, data["market"]]
+    peer = (data["industry"], peer_row(data, brief, adj)) if data.get("industry") and days[-1][0] == ctx.latest else None
+    return item, peer
+
+
+_worker = None   # 子程序的 (資料庫連線, Context)
+
+
+def init_worker(db, ctx):
+    global _worker
+    _worker = (sqlite3.connect(f"{Path(db).as_uri()}?mode=ro", uri=True), ctx)
+
+
+def worker(code):
+    return stock_files(*_worker, code)
+
+
+def build(con, have, workers=None):
+    """產生全部個股 JSON 與個股清單，回傳產生的檔數。
+    workers：用幾個程序平行產生（預設見 worker_count()）；每個程序自己開資料庫、寫自己那幾檔的檔案，
+    個股清單、同業比較依代號順序合併，輸出跟一個程序時完全一樣"""
     for table, col in (("stock_day_all", "Code"), ("institutional", "證券代號"), ("margin", "股票代號"), ("bwibbu_all", "Code"),
                        ("ex_rights", "股票代號"), ("monthly_revenue", "公司代號"),
                        ("notice", "證券代號"), ("disposition", "證券代號"), ("day_trading", "證券代號"),
@@ -586,21 +648,28 @@ def build(con, have):
         dt_days[market] = {r[0] for r in con.execute(f"SELECT DISTINCT _key FROM {trade}")} if trade in have else set()
     forecast = load_forecast(con, have, latest)
     generated_at = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).isoformat(timespec="seconds")
+    ctx = Context(have, latest, dt_days, index, forecast, generated_at, OUT_DIR, SUMMARY_DIR)
+    codes = [r[0] for r in con.execute("SELECT DISTINCT code FROM stock_day_adj ORDER BY code")]
+    db = con.execute("PRAGMA database_list").fetchone()[2]   # 記憶體裡的資料庫是空字串，子程序開不了
+    n = min(workers or worker_count(), len(codes)) if db else 1
+    con.commit()   # 子程序要讀，不能留著沒結束的寫入
+    if n <= 1:
+        results = (stock_files(con, ctx, code) for code in codes)
+        pool = None
+    else:
+        # spawn：Linux、Windows 一樣是新的程序，不會帶著主程序的資料庫連線
+        pool = mp.get_context("spawn").Pool(n, init_worker, (db, ctx))
+        results = pool.imap(worker, codes, chunksize=4)   # 依代號順序回傳，輸出跟一個程序時一樣
     listing, peers = [], {}
-    sql = ("SELECT code, date, name, open, high, low, close, volume, value, adj_close, market "
-           "FROM stock_day_adj ORDER BY code, date")
-    for code, group in groupby(con.execute(sql), key=lambda r: r[0]):
-        days = [r[1:] for r in group]
-        data = stock_json(con, have, code, days, dt_days)
-        (OUT_DIR / f"{code}.json").write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")),
-                                              encoding="utf-8")
-        brief = summary(con, have, data, [x[8] for x in days], latest, forecast, generated_at, index[data["market"]])
-        (SUMMARY_DIR / f"{code}.json").write_text(json.dumps(brief, ensure_ascii=False, separators=(",", ":")),
-                                                  encoding="utf-8")
-        # 個股清單：代號、名稱、產業、最後交易日是否為最新交易日（已下市的股票仍可查歷史）、市場
-        listing.append([code, data["name"], data.get("industry", ""), days[-1][0] == latest, data["market"]])
-        if data.get("industry") and days[-1][0] == latest:
-            peers.setdefault(data["industry"], []).append(peer_row(data, brief, [x[8] for x in days]))
+    try:
+        for item, peer in results:
+            listing.append(item)
+            if peer:
+                peers.setdefault(peer[0], []).append(peer[1])
+    finally:
+        if pool:
+            pool.terminate()   # 結果都收到了，表示檔案都寫完了；出錯時也不留下子程序
+            pool.join()
     for industry, rows in peers.items():
         out = {"industry": industry, "date": latest, "units": {"revenue_12m": "千元", "pct": "%"},
                "fields": PEER_FIELDS, "rows": sorted(rows, key=lambda r: -(r[-1] or 0))}
