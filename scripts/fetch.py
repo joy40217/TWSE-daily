@@ -13,18 +13,23 @@
   集保結算所開放資料：集保戶股權分散表（每週一份，只能取得最新一週，從開始抓的那週起累積）
 
 網站資料一律轉成跟 OpenAPI 相同的欄位格式，新舊檔案可以混用。
+上櫃（櫃買中心）跟上市、季報同時抓（見 main()）；季報過了公布期間只在每天的排程備援查（見 quarter_due()）。
 每次執行會檢查最近 LOOKBACK 個交易日，缺的就補；
 例如融資融券晚上才公布，傍晚執行時查不到，隔天執行會自動補上。
 backfill.py 也是用這裡的函式回補歷史資料。
 """
 import csv
 import datetime as dt
+import io
+import os
 import re
 import sys
+import threading
 import time
 from collections import defaultdict
 from functools import partial
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 import urllib3
@@ -92,7 +97,12 @@ RETRY_WAITS = (15, 45)   # 失敗後等幾秒再試；證交所偶爾會回空�
 # 有時要停久一點才會解除：改用這組比較長的等待時間。整次執行只有第一次擋到放棄前會等這麼久，
 # 之後再擋到就照一般的等待時間，避免整個執行時間被拖得很長
 BLOCK_WAITS = (15, 60, 180, 300)   # 擋一下的話 15 秒就恢復；擋比較久的多等幾次，最多約 9 分鐘
-blocked_out = False   # 已經有一個網址等完 BLOCK_WAITS 還是被擋
+blocked_out = set()   # 已經有網址等完 BLOCK_WAITS 還是被擋的網站（上市、上櫃同時抓，各自算）
+# 一次查詢最多花幾秒（含下載）。requests 的 timeout 是「多久沒收到資料」，櫃買中心有時一點一點慢慢送，
+# 一次查詢拖 3～4 分鐘才逾時；超過這個時間就放棄、照一般錯誤等一下再試。
+# 平常 JSON 幾秒就好；公開資訊觀測站的季報平常約 10 秒，慢的時候 1～2 分鐘也會成功，所以給長一點
+JSON_LIMIT = 90
+TEXT_LIMIT = 180
 
 
 class Blocked(Exception):
@@ -105,15 +115,37 @@ def check_blocked(r):
         raise Blocked(f"被網站防火牆擋下（HTTP {r.status_code}，「因為安全性考量，您所執行的頁面無法呈現」）")
 
 
-def retry_wait(attempt, error, retries=len(RETRY_WAITS) + 1):
+def retry_wait(attempt, error, retries=len(RETRY_WAITS) + 1, host=""):
     """第 attempt 次失敗後要等幾秒；回傳 None 表示不再重試。retries 是一般錯誤最多查幾次"""
-    global blocked_out
-    if isinstance(error, Blocked) and not blocked_out:
+    if isinstance(error, Blocked) and host not in blocked_out:
         if attempt <= len(BLOCK_WAITS):
             return BLOCK_WAITS[attempt - 1]
-        blocked_out = True
+        blocked_out.add(host)
         return None
     return RETRY_WAITS[min(attempt, len(RETRY_WAITS)) - 1] if attempt < retries else None
+
+
+def site(url):
+    """被擋的時間各網站分開算：證交所和公開資訊觀測站是同一個防火牆，算同一個"""
+    host = urlsplit(url).hostname or ""
+    return "twse" if host.endswith("twse.com.tw") else host
+
+
+def request(url, limit, timeout, verify=True, data=None, headers=None):
+    """GET（data 有值時 POST），整個查詢超過 limit 秒還沒下載完就丟出 Timeout"""
+    start = time.monotonic()
+    r = requests.request("POST" if data else "GET", url, data=data, headers=headers, timeout=timeout,
+                         verify=verify, stream=True)
+    try:
+        body = bytearray()
+        for chunk in r.iter_content(16384):
+            body += chunk
+            if time.monotonic() - start > limit:
+                raise requests.exceptions.Timeout(f"超過 {limit} 秒還沒下載完（已收到 {len(body) // 1024} KB）")
+        r._content = bytes(body)
+    finally:
+        r.close()
+    return r
 
 
 def get_json(url: str, retries: int = len(RETRY_WAITS) + 1):
@@ -123,7 +155,7 @@ def get_json(url: str, retries: int = len(RETRY_WAITS) + 1):
     while True:
         attempt += 1
         try:
-            r = requests.get(url, headers=headers, timeout=60, verify=verify)
+            r = request(url, JSON_LIMIT, 60, verify, headers=headers)
             check_blocked(r)
             r.raise_for_status()
             r.encoding = "utf-8"
@@ -140,7 +172,7 @@ def get_json(url: str, retries: int = len(RETRY_WAITS) + 1):
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
             verify = False
         except Exception as e:  # noqa: BLE001
-            wait = retry_wait(attempt, e, retries)
+            wait = retry_wait(attempt, e, retries, site(url))
             print(f"  第 {attempt} 次失敗：{e}" + (f"，{wait} 秒後重試" if wait else ""))
             if wait is None:
                 break
@@ -156,8 +188,7 @@ def get_text(url: str, encoding: str = "utf-8", data=None):
     while True:
         attempt += 1
         try:
-            r = (requests.post(url, data=data, headers=headers, timeout=60) if data
-                 else requests.get(url, headers=headers, timeout=120))
+            r = request(url, TEXT_LIMIT, 60 if data else 120, data=data, headers=headers)
             if r.status_code == 404:
                 return None
             r.encoding = encoding
@@ -165,7 +196,7 @@ def get_text(url: str, encoding: str = "utf-8", data=None):
             r.raise_for_status()
             return r.content.decode(encoding, errors="replace")
         except Exception as e:  # noqa: BLE001
-            wait = retry_wait(attempt, e)
+            wait = retry_wait(attempt, e, host=site(url))
             print(f"  第 {attempt} 次失敗：{e}" + (f"，{wait} 秒後重試" if wait else ""))
             if wait is None:
                 break
@@ -550,6 +581,20 @@ def income_statement(year: int, season: int, market: str = "sii"):
 def balance_sheet(year: int, season: int, market: str = "sii"):
     """資產負債表彙總：季底的餘額（不是累計）"""
     return mops_summary("t163sb05", year, season, market)
+
+
+QUARTER_DEADLINE = {1: (5, 15), 2: (8, 14), 3: (11, 14), 4: (3, 31)}   # 季報公布期限（第 4 季是隔年）
+QUARTER_GRACE = 14   # 期限後幾天內還算公布期間（晚交、更正）
+
+
+def quarter_due(year, season):
+    """這次要不要查這一季：公布期限後 QUARTER_GRACE 天內每次都查（公司陸續公布）；過了以後只偶爾有補申報、更正，
+    GitHub Actions 上只在每天一次的排程備援查，Worker 觸發的兩次不查，省下約 1 分鐘（觀測站慢的時候好幾分鐘）。
+    不是在 GitHub Actions 上執行（本機、NAS）時每次都查"""
+    if os.environ.get("GITHUB_EVENT_NAME", "schedule") == "schedule":
+        return True
+    month, day = QUARTER_DEADLINE[season]
+    return TODAY <= dt.date(year + (season == 4), month, day) + dt.timedelta(days=QUARTER_GRACE)
 
 
 def recent_quarters(n=2):
@@ -976,6 +1021,9 @@ def fetch_openapi(name, cfg):
 def fetch_by_quarter(name, cfg):
     for year, season in recent_quarters():
         key = f"{year}-Q{season}"
+        if not quarter_due(year, season):
+            print(f"  {key} 已過公布期間，只在每天的排程備援查")
+            continue
         out = out_path(name, key)
         rows = cfg["by_quarter"](year, season)
         if not rows:
@@ -986,47 +1034,99 @@ def fetch_by_quarter(name, cfg):
             save(name, key, rows, overwrite=True)
 
 
+def fetch_dataset(name, failed):
+    """抓一個資料集；失敗的名稱加進 failed（optional 的只顯示警告）"""
+    cfg = DATASETS[name]
+    print(f"[{name}]")
+    try:
+        if "by_day" in cfg:
+            fetch_by_day(name, cfg)
+        elif "snapshot" in cfg:
+            rows = cfg["snapshot"]()
+            out = DATA_DIR / name / f"{name}.csv"
+            write_csv(out, rows, overwrite=True)
+            print(f"  已更新 {out.relative_to(DATA_DIR)}（{len(rows)} 筆）")
+        elif "by_month" in cfg:
+            # 月初時連上個月一起查，避免月底的交易日漏掉
+            months = {f"{d:%Y-%m}": d for d in (TODAY - dt.timedelta(days=10), TODAY)}
+            for day in sorted(months.values()):
+                for key, rows in sorted(cfg["by_month"](day).items()):
+                    if not out_path(name, key).exists():
+                        save(name, key, rows)
+        elif "by_quarter" in cfg:
+            fetch_by_quarter(name, cfg)
+        elif "weekly" in cfg:
+            key, rows = cfg["weekly"]()
+            save(name, key, rows)
+        elif "by_range" in cfg:
+            groups = cfg["by_range"](TODAY - dt.timedelta(days=14), TODAY)
+            if not groups:
+                print("  這段期間沒有資料")
+            for key in sorted(groups):
+                save(name, key, groups[key])
+        else:
+            fetch_openapi(name, cfg)
+            time.sleep(1)
+    except Exception as e:  # noqa: BLE001
+        if cfg.get("optional"):
+            print(f"  警告：{e}（下次執行再試）")
+            return
+        print(f"  失敗：{e}")
+        failed.append(name)
+
+
+# 上櫃（櫃買中心網站、OpenAPI）是另一個網站，跟上市同時抓，總時間從兩邊相加變成取比較慢的一邊；
+# 上櫃季報在公開資訊觀測站，跟證交所同一個防火牆，放在上市那邊依序查，不要兩邊同時打同一個網站。
+# 加權指數要最先抓（它的日期就是交易日清單），集保要最後（只留兩邊最新行情裡有的股票）
+FIRST, LAST = ("taiex",), ("shareholding",)
+
+
+def is_tpex_lane(name):
+    return name.startswith("tpex_") and "by_quarter" not in DATASETS[name]
+
+
+class LanePrefix(io.TextIOBase):
+    """同時抓的時候，上櫃那邊輸出的每一行前面加「上櫃｜」；一次寫出一整行，兩邊不會混在同一行"""
+
+    def __init__(self, out):
+        self.out, self.partial, self.lock = out, {}, threading.Lock()
+
+    def write(self, s):
+        thread = threading.current_thread().name
+        *lines, rest = (self.partial.pop(thread, "") + s).split("\n")
+        if rest:
+            self.partial[thread] = rest
+        if lines:
+            prefix = "上櫃｜" if thread == "tpex" else ""
+            with self.lock:
+                self.out.write("".join(f"{prefix}{line}\n" for line in lines))
+                self.out.flush()
+        return len(s)
+
+    def flush(self):
+        self.out.flush()
+
+
 def main() -> int:
     failed = []
-    for name, cfg in DATASETS.items():
-        print(f"[{name}]")
-        try:
-            if "by_day" in cfg:
-                fetch_by_day(name, cfg)
-            elif "snapshot" in cfg:
-                rows = cfg["snapshot"]()
-                out = DATA_DIR / name / f"{name}.csv"
-                write_csv(out, rows, overwrite=True)
-                print(f"  已更新 {out.relative_to(DATA_DIR)}（{len(rows)} 筆）")
-            elif "by_month" in cfg:
-                # 月初時連上個月一起查，避免月底的交易日漏掉
-                months = {f"{d:%Y-%m}": d for d in (TODAY - dt.timedelta(days=10), TODAY)}
-                for day in sorted(months.values()):
-                    for key, rows in sorted(cfg["by_month"](day).items()):
-                        if not out_path(name, key).exists():
-                            save(name, key, rows)
-            elif "by_quarter" in cfg:
-                fetch_by_quarter(name, cfg)
-            elif "weekly" in cfg:
-                key, rows = cfg["weekly"]()
-                save(name, key, rows)
-            elif "by_range" in cfg:
-                groups = cfg["by_range"](TODAY - dt.timedelta(days=14), TODAY)
-                if not groups:
-                    print("  這段期間沒有資料")
-                for key in sorted(groups):
-                    save(name, key, groups[key])
-            else:
-                fetch_openapi(name, cfg)
-                time.sleep(1)
-        except Exception as e:  # noqa: BLE001
-            if cfg.get("optional"):
-                print(f"  警告：{e}（下次執行再試）")
-                continue
-            print(f"  失敗：{e}")
-            failed.append(name)
+    middle = [n for n in DATASETS if n not in FIRST + LAST]
+    for name in FIRST:
+        fetch_dataset(name, failed)
+    stdout, sys.stdout = sys.stdout, LanePrefix(sys.stdout)
+    try:
+        tpex = threading.Thread(name="tpex", daemon=True,
+                                target=lambda: [fetch_dataset(n, failed) for n in middle if is_tpex_lane(n)])
+        tpex.start()
+        for name in middle:
+            if not is_tpex_lane(name):
+                fetch_dataset(name, failed)
+        tpex.join()
+    finally:
+        sys.stdout = stdout
+    for name in LAST:
+        fetch_dataset(name, failed)
     if failed:
-        print("以下資料集失敗：", ", ".join(failed))
+        print("以下資料集失敗：", ", ".join(sorted(failed, key=list(DATASETS).index)))
         return 1
     return 0
 
