@@ -30,7 +30,29 @@ jobs:
     outputs:
       stale: ${{ steps.stale.outputs.stale }}
     steps:
+      # 抓資料只用到今年和去年（台灣時間）的檔案：最近幾個交易日、最近兩季、月營收、--stale 檢查的日報；
+      # 只下載這些（約 1 萬個檔案、170 MB），不必下載全部 6 萬多個檔案（775 MB），省下約 45 秒。
+      # 資料集最上層的檔案（除權息預告、休市日程）也要。跨年時去年的資料夾還在，月初、季報查到去年的也找得到。
+      # 要寫到範圍外的檔案時 git add 會報錯、commit 失敗，不會悄悄漏掉
+      - name: 決定要下載的資料夾
+        id: sparse
+        run: |
+          year=$(TZ=Asia/Taipei date +%Y)
+          {
+            echo "patterns<<EOF"
+            echo "/scripts/"
+            echo "/data/*/*.csv"
+            for y in $((year - 1)) $year; do
+              echo "/data/*/$y/"
+              echo "/site/data/days/$y/"
+            done
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: ${{ steps.sparse.outputs.patterns }}
+          sparse-checkout-cone-mode: false
 
       - uses: actions/setup-python@v5
         with:
