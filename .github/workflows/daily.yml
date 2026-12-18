@@ -99,6 +99,19 @@ jobs:
         with:
           ref: main   # 拿到 fetch 剛 commit 的資料
 
+      # 上次的資料庫（twse.db，約 5 GB，壓縮後約 1.5 GB）留在快取裡，build_db.py 只匯入新增、修改的 CSV，
+      # 索引也不必重建，網頁約提早 1.5～2 分鐘更新。每次執行存一份新的（快取不能覆寫），
+      # 還原時拿最新那份；repo 快取滿 10 GB 時 GitHub 會清掉最舊的。
+      # 快取不見、下載太慢或內容對不上（壞掉、build_db.py 改過、上次沒更新完）都會自動全部重建，跟沒有快取時一樣
+      - name: 還原資料庫快取
+        uses: actions/cache/restore@v4
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: "2"   # 預設一段可以等 10 分鐘；下載卡住就放棄，全部重建只要約 3 分鐘
+        with:
+          path: twse.db
+          key: twse-db-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: twse-db-
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -170,3 +183,12 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           REPORT_URL: ${{ steps.deploy.outputs.page_url || steps.deploy_retry.outputs.page_url }}
         run: python scripts/report.py --notify ${{ steps.build.outputs.new_day }}
+
+      # 放在最後：壓縮、上傳約 1.5 GB 要一點時間，不要延後網頁和通知。報告產生成功才存（中途失敗的資料庫不留）；
+      # 後面的步驟失敗也照樣存
+      - name: 儲存資料庫快取
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: twse.db
+          key: twse-db-${{ github.run_id }}-${{ github.run_attempt }}
